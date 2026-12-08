@@ -1,4 +1,4 @@
-"""Run the complete acceptance test suite across all phases."""
+"""Run the complete acceptance test suite across all test modules."""
 
 import os
 import sys
@@ -11,7 +11,7 @@ if ROOT not in sys.path:
 
 def main() -> int:
     loader = unittest.TestLoader()
-    suite = loader.discover(os.path.join(ROOT, "tests"), pattern="test_phase*.py")
+    suite = loader.discover(os.path.join(ROOT, "tests"), pattern="test_*.py")
     runner = unittest.TextTestRunner(verbosity=2)
     result = runner.run(suite)
     return 0 if result.wasSuccessful() else 1

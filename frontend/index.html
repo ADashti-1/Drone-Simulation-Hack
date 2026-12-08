@@ -3,63 +3,144 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>AERO-LAB // MuJoCo Physical AI Drone Hackathon</title>
-  <link rel="stylesheet" href="/static/css/styles.css" />
+  <title>DroneSim — MuJoCo Autonomous Flight Lab</title>
+  <link rel="stylesheet" href="static/vendor/codemirror/lib/codemirror.css" />
+  <link rel="stylesheet" href="static/vendor/codemirror/addon/dialog/dialog.css" />
+  <link rel="stylesheet" href="static/vendor/codemirror/addon/hint/show-hint.css" />
+  <link rel="stylesheet" href="static/css/styles.css" />
 </head>
 <body>
   <!-- Auth Overlay Modal -->
-  <div id="auth-overlay" class="modal-overlay hidden">
-    <div class="auth-card glass-panel">
+  <div id="auth-overlay" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="auth-dialog-title">
+    <div class="auth-card panel">
       <div class="brand-lockup">
-        <span class="brand-mark">◈</span>
+        <svg class="brand-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <circle cx="6" cy="6" r="2.75" /><circle cx="18" cy="6" r="2.75" />
+          <circle cx="6" cy="18" r="2.75" /><circle cx="18" cy="18" r="2.75" />
+          <path d="M8.2 8.2L10.5 10.5M15.8 8.2L13.5 10.5M8.2 15.8L10.5 13.5M15.8 15.8L13.5 13.5" />
+          <rect x="9.5" y="9.5" width="5" height="5" rx="1" />
+        </svg>
         <div>
-          <div class="brand-title">AERO-LAB SIM</div>
-          <div class="brand-sub">MUJOCO PHYSICAL AI DRONE HACKATHON</div>
+          <div id="auth-dialog-title" class="brand-title">DroneSim</div>
+          <div class="brand-sub">MuJoCo Autonomous Flight Lab</div>
         </div>
       </div>
-      <div class="auth-tabs">
-        <button id="tab-login" class="tab-btn active" onclick="App.setAuthMode('login')">Sign In</button>
-        <button id="tab-register" class="tab-btn" onclick="App.setAuthMode('register')">Register Participant</button>
+
+      <div class="auth-tabs" role="tablist">
+        <button id="tab-login" type="button" class="tab-btn active" role="tab" onclick="App.setAuthMode('login')">Sign In</button>
+        <button id="tab-register" type="button" class="tab-btn" role="tab" onclick="App.setAuthMode('register')">Register</button>
       </div>
+
       <form id="auth-form" onsubmit="App.submitAuth(event)">
-        <label class="field-label">Username</label>
-        <input id="auth-username" type="text" class="input" placeholder="e.g. alex_robotics or host" required />
-        <label class="field-label">Password</label>
-        <input id="auth-password" type="password" class="input" placeholder="Enter password" required />
-        <div id="auth-error" class="error-banner hidden"></div>
-        <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block">Sign In</button>
+        <label class="field-label" for="auth-username">Username</label>
+        <input id="auth-username" type="text" class="input" autocomplete="username" placeholder="Enter username" required />
+
+        <label class="field-label" for="auth-password">Password</label>
+        <input id="auth-password" type="password" class="input" autocomplete="current-password" placeholder="Enter password" required />
+
+        <div class="auth-server-row">
+          <div class="row-between">
+            <label class="field-label" for="auth-server-url" style="margin:0">Server URL (optional)</label>
+            <span id="auth-server-status" class="pill pill-muted">CHECKING</span>
+          </div>
+          <input id="auth-server-url" type="url" class="input mono" placeholder="Leave blank for this server (or https://...)" />
+        </div>
+
+        <div id="auth-error" class="error-banner hidden" role="alert"></div>
+        <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block" style="margin-top:12px">Sign In</button>
       </form>
+
       <div class="auth-hint">
-        <div><strong>Host Admin:</strong> <code>host</code> / <code>host123</code></div>
-        <div>Participants can register a new account and create or join a team.</div>
+        Register a participant account to create or join a team room, or sign in with credentials provided by your organizer.
       </div>
     </div>
   </div>
 
+  <!-- Server Endpoint Modal -->
+  <div id="server-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="server-modal-title" onclick="if (event.target === this) App.closeServerModal()">
+    <div class="auth-card panel">
+      <div class="panel-header">
+        <span id="server-modal-title" class="panel-title">Server Connection</span>
+        <button type="button" class="btn btn-xs btn-ghost" aria-label="Close server settings" onclick="App.closeServerModal()">Close</button>
+      </div>
+      <div id="server-modal-status" class="info-banner" style="margin-bottom:10px">Checking server...</div>
+      <label class="field-label" for="server-modal-url">Backend Server URL</label>
+      <input id="server-modal-url" type="url" class="input mono" placeholder="Leave blank for same-origin (e.g. https://sim.example.com)" />
+      <p class="text-muted-sm" style="margin-top:6px">
+        HTTP/HTTPS and WebSocket (<code>ws://</code> / <code>wss://</code>) endpoints resolve automatically. You can also pass <code>?server=https://...</code> in the URL.
+      </p>
+      <div class="row" style="margin-top:12px;justify-content:flex-end">
+        <button type="button" class="btn btn-sm btn-outline" onclick="App.applyServerUrl('', true)">Use Same-Origin</button>
+        <button type="button" class="btn btn-sm btn-primary" onclick="App.applyServerUrl(document.getElementById('server-modal-url').value, true)">Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Mobile Sidebar Backdrop -->
+  <div id="sidebar-backdrop" class="sidebar-backdrop" onclick="App.closeSidebar()"></div>
+
   <div class="app-shell">
-    <!-- Left Technical Sidebar -->
-    <aside class="sidebar">
+    <!-- Left Navigation Sidebar -->
+    <aside class="sidebar" aria-label="Primary navigation">
       <div class="sidebar-header">
-        <div class="brand-mark">◈</div>
+        <svg class="brand-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true">
+          <circle cx="6" cy="6" r="2.75" /><circle cx="18" cy="6" r="2.75" />
+          <circle cx="6" cy="18" r="2.75" /><circle cx="18" cy="18" r="2.75" />
+          <path d="M8.2 8.2L10.5 10.5M15.8 8.2L13.5 10.5M8.2 15.8L10.5 13.5M15.8 15.8L13.5 13.5" />
+          <rect x="9.5" y="9.5" width="5" height="5" rx="1" />
+        </svg>
         <div>
-          <div class="brand-title">AERO-LAB</div>
-          <div class="brand-sub">MUJOCO v4 PHYSICS</div>
+          <div class="brand-title">DroneSim</div>
+          <div class="brand-sub">MuJoCo Flight Lab</div>
         </div>
       </div>
 
       <nav class="nav-list" id="main-nav">
-        <button class="nav-item active" data-view="dashboard"><span class="nav-icon">◫</span>Dashboard</button>
-        <button class="nav-item" data-view="competition"><span class="nav-icon">◎</span>Competition</button>
-        <button class="nav-item" data-view="builder"><span class="nav-icon">❖</span>Drone Builder</button>
-        <button class="nav-item" data-view="catalog"><span class="nav-icon">▤</span>Component Library</button>
-        <button class="nav-item" data-view="sensors"><span class="nav-icon">◉</span>Sensor Configuration</button>
-        <button class="nav-item" data-view="ide"><span class="nav-icon">⌨</span>Python IDE</button>
-        <button class="nav-item" data-view="sim"><span class="nav-icon">▶</span>Simulation Lab</button>
-        <button class="nav-item" data-view="team"><span class="nav-icon">◬</span>Team Room</button>
-        <button class="nav-item" data-view="leaderboard"><span class="nav-icon">▲</span>Leaderboard</button>
-        <button class="nav-item" data-view="help"><span class="nav-icon">?</span>Help &amp; Docs</button>
+        <button type="button" class="nav-item active" data-view="dashboard">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+          Dashboard
+        </button>
+        <button type="button" class="nav-item" data-view="competition">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="4"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3"/></svg>
+          Competition
+        </button>
+        <button type="button" class="nav-item" data-view="builder">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4l-5.6 5.6a1.5 1.5 0 0 0 2.1 2.1l5.6-5.6a4 4 0 0 0 5.4-5.4l-2.2 2.2-2.1-2.1 2.2-2.2z"/></svg>
+          Drone Builder
+        </button>
+        <button type="button" class="nav-item" data-view="catalog">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+          Component Library
+        </button>
+        <button type="button" class="nav-item" data-view="sensors">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="2.5"/><path d="M16.2 7.8a6 6 0 0 1 0 8.4M7.8 16.2a6 6 0 0 1 0-8.4M19.1 4.9a10 10 0 0 1 0 14.2M4.9 19.1a10 10 0 0 1 0-14.2"/></svg>
+          Sensors
+        </button>
+        <button type="button" class="nav-item" data-view="ide">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg>
+          Python IDE
+        </button>
+        <button type="button" class="nav-item" data-view="sim">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+          Simulation Lab
+        </button>
+        <button type="button" class="nav-item" data-view="team">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="9" cy="7" r="3"/><path d="M3 20v-1a5 5 0 0 1 10 0v1"/><circle cx="17" cy="9" r="2.5"/><path d="M15 20v-1a4 4 0 0 1 6 0v1"/></svg>
+          Team Room
+        </button>
+        <button type="button" class="nav-item" data-view="leaderboard">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="12" width="5" height="8" rx="1"/><rect x="9.5" y="6" width="5" height="14" rx="1"/><rect x="16" y="10" width="5" height="10" rx="1"/></svg>
+          Leaderboard
+        </button>
+        <button type="button" class="nav-item" data-view="help">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>
+          API &amp; Docs
+        </button>
         <div id="host-nav-divider" class="nav-divider hidden"></div>
-        <button id="host-nav-btn" class="nav-item nav-host hidden" data-view="host"><span class="nav-icon">★</span>Host Control Panel</button>
+        <button id="host-nav-btn" type="button" class="nav-item nav-host hidden" data-view="host">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 2l3 7h7l-5.5 4.5L18.5 21 12 16.5 5.5 21l2-7.5L2 9h7z"/></svg>
+          Host Panel
+        </button>
       </nav>
 
       <div class="sidebar-footer">
@@ -67,7 +148,7 @@
           <div class="user-name" id="ui-username">Not signed in</div>
           <div class="user-meta" id="ui-user-meta">—</div>
         </div>
-        <button class="btn btn-ghost btn-sm" onclick="App.logout()">Sign Out</button>
+        <button type="button" class="btn btn-ghost btn-sm" onclick="App.logout()">Sign Out</button>
       </div>
     </aside>
 
@@ -75,13 +156,19 @@
     <div class="main-area">
       <header class="topbar">
         <div class="topbar-left">
+          <button type="button" class="btn btn-ghost btn-sm mobile-menu-btn" aria-label="Toggle navigation" onclick="App.toggleSidebar()">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg>
+          </button>
           <h1 id="page-title" class="page-title">Dashboard</h1>
-          <span id="topbar-track-pill" class="pill pill-cyan">TRACK A: HOOP NAVIGATION</span>
+          <span id="topbar-track-pill" class="pill pill-cyan">TRACK A: HOOPS</span>
         </div>
         <div class="topbar-right">
-          <span id="topbar-team-pill" class="pill pill-muted">No Team</span>
+          <button id="topbar-server-pill" type="button" class="btn btn-xs server-pill" onclick="App.openServerModal()" title="Configure backend server URL">
+            <span class="status-dot"></span><span class="mono">server</span>
+          </button>
+          <span id="topbar-team-pill" class="pill pill-muted">NO TEAM</span>
           <span id="topbar-sim-pill" class="pill pill-muted">SIM: IDLE</span>
-          <button class="btn btn-sm btn-outline" onclick="App.navigate('sim')">Open Simulation Lab</button>
+          <button type="button" class="btn btn-sm btn-outline" onclick="App.navigate('sim')">Simulation Lab</button>
         </div>
       </header>
 
@@ -90,14 +177,31 @@
   </div>
 
   <!-- Toast Container -->
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
-  <script src="/static/js/drone3d.js"></script>
-  <script src="/static/js/lidar_view.js"></script>
-  <script src="/static/js/views_core.js"></script>
-  <script src="/static/js/views_builder.js"></script>
-  <script src="/static/js/views_sim.js"></script>
-  <script src="/static/js/views_host.js"></script>
-  <script src="/static/js/app.js"></script>
+  <!-- Self-hosted CodeMirror 5 -->
+  <script src="static/vendor/codemirror/lib/codemirror.js"></script>
+  <script src="static/vendor/codemirror/mode/python/python.js"></script>
+  <script src="static/vendor/codemirror/addon/edit/closebrackets.js"></script>
+  <script src="static/vendor/codemirror/addon/edit/matchbrackets.js"></script>
+  <script src="static/vendor/codemirror/addon/comment/comment.js"></script>
+  <script src="static/vendor/codemirror/addon/selection/active-line.js"></script>
+  <script src="static/vendor/codemirror/addon/dialog/dialog.js"></script>
+  <script src="static/vendor/codemirror/addon/search/searchcursor.js"></script>
+  <script src="static/vendor/codemirror/addon/search/search.js"></script>
+  <script src="static/vendor/codemirror/addon/search/jump-to-line.js"></script>
+  <script src="static/vendor/codemirror/addon/hint/show-hint.js"></script>
+
+  <!-- Application Modules -->
+  <script src="static/js/api_client.js"></script>
+  <script src="static/js/drone3d.js"></script>
+  <script src="static/js/lidar_view.js"></script>
+  <script src="static/js/ide_editor.js"></script>
+  <script src="static/js/sim_controller.js"></script>
+  <script src="static/js/views_core.js"></script>
+  <script src="static/js/views_builder.js"></script>
+  <script src="static/js/views_sim.js"></script>
+  <script src="static/js/views_host.js"></script>
+  <script src="static/js/app.js"></script>
 </body>
 </html>

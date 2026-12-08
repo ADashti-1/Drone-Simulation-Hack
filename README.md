@@ -89,10 +89,11 @@ Forward HTTP and WebSocket upgrades (`Upgrade` / `Connection: upgrade`) to the b
 
 DroneSim ships as an installable Progressive Web App (`manifest.json`, `sw.js`, icons, deep-link routing, and shareable `?join=CODE#team` links) that can be hosted on **Firebase Hosting** while connecting to any HTTPS/WSS MuJoCo backend:
 
-- **Firebase Hosting + Live Tunnel (from your GPU machine):**
+- **One-command Local Backend + Tunnel + Firebase Hosting (recommended for GPU laptops):**
   ```bash
-  ./scripts/expose_and_deploy.sh http://127.0.0.1:8080
+  ./launch.sh
   ```
+  Starts the HD MuJoCo backend, opens a Cloudflare HTTPS/WSS tunnel, updates Firebase Hosting (`https://dronesim-flight-lab.web.app`) to point to it, and stops both cleanly on `Ctrl+C`. Use `./launch.sh --local-only` to run offline without a tunnel.
 - **Firebase Hosting + Permanent Cloud Backend (Cloud Run / Render / Fly.io / VPS):**
   ```bash
   ./scripts/deploy_firebase.sh https://your-backend.example.com

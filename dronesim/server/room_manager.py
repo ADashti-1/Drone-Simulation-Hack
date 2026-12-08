@@ -1,13 +1,15 @@
-"""Authoritative multiplayer room manager: isolated private team rooms + Main Competition Final Arena."""
+"""Authoritative multiplayer room manager: isolated team rooms, Final Arena, and non-blocking GL/WS streaming."""
 
 from __future__ import annotations
 
 import asyncio
-from concurrent.futures import ThreadPoolExecutor
+import functools
+import inspect
+import logging
 import os
 import time
-from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Set, Tuple
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from aiohttp import web
 
@@ -20,7 +22,15 @@ from ..hardware.config import (
     create_default_track_b_drone,
 )
 
+logger = logging.getLogger("dronesim.rooms")
+
 EXAMPLES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "examples"))
+VALID_VIEW_MODES = frozenset({"third_person", "drone_fpv", "drone_fpv_secondary", "top_down", "lidar"})
+# Neutral/cool palette that does not trigger Track A orange hoop or Track B bright-green drop-zone detectors
+FINAL_ARENA_PALETTE = ("#3b82f6", "#6366f1", "#0ea5e9", "#a855f7", "#14b8a6", "#94a3b8")
+
+_RENDER_PARAMS = inspect.signature(SimulationSession.render_view_jpeg_b64).parameters
+_SUPPORTS_CAMERA_OVERRIDES = "focus_drone_id" in _RENDER_PARAMS
 
 
 def load_example_scripts() -> Dict[str, str]:
@@ -33,13 +43,103 @@ def load_example_scripts() -> Dict[str, str]:
     return scripts
 
 
-@dataclass(eq=False)
 class ConnectedClient:
-    ws: web.WebSocketResponse
-    user_id: str
-    username: str
-    role: str
-    view_mode: str = "third_person"
+    """Per-WebSocket client state with independent camera/focus controls and drop-oldest frame backpressure."""
+
+    def __init__(
+        self,
+        ws: web.WebSocketResponse,
+        token: str,
+        user_id: str,
+        username: str,
+        role: str,
+        view_mode: str = "third_person",
+        focus_drone_id: Optional[str] = None,
+        stream_fps: float = 15.0,
+        jpeg_quality: int = 76,
+    ) -> None:
+        self.ws = ws
+        self.token = token
+        self.user_id = user_id
+        self.username = username
+        self.role = role
+        self.view_mode = view_mode if view_mode in VALID_VIEW_MODES else "third_person"
+        self.focus_drone_id = focus_drone_id
+        self.orbit_azimuth: float = 135.0
+        self.orbit_elevation: float = -24.0
+        self.orbit_distance: float = 4.2
+        self.stream_fps: float = max(1.0, min(20.0, float(stream_fps)))
+        self.jpeg_quality: int = max(35, min(92, int(jpeg_quality)))
+        self.last_sent_ts: float = 0.0
+        self.dirty: bool = True
+
+        self._control_queue: asyncio.Queue[Dict[str, Any]] = asyncio.Queue(maxsize=64)
+        self._pending_frame: Optional[Dict[str, Any]] = None
+        self._wakeup = asyncio.Event()
+        self._closed = False
+        self._sender_task: Optional[asyncio.Task] = None
+
+    def enqueue_control(self, msg: Dict[str, Any]) -> None:
+        if self._closed:
+            return
+        if self._control_queue.full():
+            try:
+                self._control_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+        try:
+            self._control_queue.put_nowait(msg)
+        except asyncio.QueueFull:
+            return
+        self._wakeup.set()
+
+    def enqueue_frame(self, frame_msg: Dict[str, Any]) -> None:
+        if self._closed:
+            return
+        self._pending_frame = frame_msg
+        self._wakeup.set()
+
+    def start_sender(self, on_dead: Callable[["ConnectedClient"], None]) -> None:
+        if self._sender_task is None:
+            self._sender_task = asyncio.create_task(self._sender_loop(on_dead))
+
+    async def _sender_loop(self, on_dead: Callable[["ConnectedClient"], None]) -> None:
+        try:
+            while not self._closed and not self.ws.closed:
+                await self._wakeup.wait()
+                self._wakeup.clear()
+
+                while not self._control_queue.empty():
+                    msg = self._control_queue.get_nowait()
+                    await asyncio.wait_for(self.ws.send_json(msg), timeout=3.0)
+
+                frame = self._pending_frame
+                if frame is not None:
+                    self._pending_frame = None
+                    await asyncio.wait_for(self.ws.send_json(frame), timeout=3.0)
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            self._closed = True
+            on_dead(self)
+
+    async def close(self, code: int = 1000, message: bytes = b"") -> None:
+        self._closed = True
+        self._wakeup.set()
+        if self._sender_task is not None:
+            self._sender_task.cancel()
+            try:
+                await self._sender_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+            self._sender_task = None
+        if not self.ws.closed:
+            try:
+                await self.ws.close(code=code, message=message)
+            except Exception:
+                pass
 
 
 class ManagedRoom:
@@ -54,16 +154,44 @@ class ManagedRoom:
         self.result_recorded: bool = False
         self.participating_teams: List[str] = [team_id] if team_id else []
         self.last_active_ts: float = time.time()
+        self.dirty: bool = True
+        self.seq: int = 0
+
+    def mark_dirty(self) -> None:
+        self.dirty = True
+        self.last_active_ts = time.time()
+
+    def viewer_names(self) -> List[str]:
+        return sorted({c.username for c in self.clients})
+
+    def broadcast_event(self, event: str, data: Optional[Dict[str, Any]] = None) -> None:
+        msg = {
+            "type": "room_event",
+            "room_id": self.room_id,
+            "event": event,
+            "data": data or {},
+        }
+        for client in list(self.clients):
+            client.enqueue_control(msg)
 
 
 class RoomManager:
-    """Coordinates all private team rooms, the Main Competition Final Arena,
-    competition settings, and the authoritative physics/render broadcast loop.
-    """
+    """Coordinates private team rooms, Final Arena, competition settings, and non-blocking simulation ticks."""
 
-    def __init__(self, db: HackathonDatabase, enable_camera_render: bool = True) -> None:
+    def __init__(
+        self,
+        db: HackathonDatabase,
+        enable_camera_render: bool = True,
+        stream_fps: float = 15.0,
+        max_rooms: int = 32,
+        room_idle_ttl_s: float = 900.0,
+    ) -> None:
         self.db = db
         self.enable_camera_render = enable_camera_render
+        self.stream_fps = max(2.0, min(30.0, float(stream_fps)))
+        self.max_rooms = max(1, int(max_rooms))
+        self.room_idle_ttl_s = max(30.0, float(room_idle_ttl_s))
+
         saved_settings = db.load_competition_settings("comp_default")
         self.settings = CompetitionSettings.from_dict(saved_settings) if saved_settings else CompetitionSettings()
         self.db.save_competition_settings(self.settings.competition_id, self.settings.to_dict())
@@ -73,10 +201,15 @@ class RoomManager:
         self.examples = load_example_scripts()
         self._bg_task: Optional[asyncio.Task] = None
         self._running = False
+        self._last_reap_ts = time.time()
+        # Dedicated single-thread executor preserves OpenGL context affinity without blocking aiohttp
+        self._gl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dronesim-gl")
 
-    async def run_in_gl(self, fn, *args):
-        """Execute MuJoCo/GLFW OpenGL operations strictly on the OS main thread (GLFW Win32 requirement)."""
-        return fn(*args)
+    async def run_in_gl(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run MuJoCo physics / OpenGL operations on the dedicated worker thread."""
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        return await loop.run_in_executor(self._gl_executor, call)
 
     def start_background_loop(self) -> None:
         if not self._running:
@@ -85,19 +218,38 @@ class RoomManager:
 
     async def stop_background_loop(self) -> None:
         self._running = False
-        if self._bg_task:
+        if self._bg_task is not None:
             self._bg_task.cancel()
             try:
                 await self._bg_task
             except asyncio.CancelledError:
                 pass
             self._bg_task = None
-        for r in list(self.rooms.values()):
-            await self.run_in_gl(r.session.close)
+
+        all_rooms: List[ManagedRoom] = list(self.rooms.values())
+        if self.final_arena is not None:
+            all_rooms.append(self.final_arena)
+
+        for room in all_rooms:
+            for client in list(room.clients):
+                await client.close(code=1001, message=b"Server shutting down")
+            room.clients.clear()
+
+        for room in list(self.rooms.values()):
+            await self.run_in_gl(room.session.close)
         self.rooms.clear()
-        if self.final_arena:
+
+        if self.final_arena is not None:
             await self.run_in_gl(self.final_arena.session.close)
             self.final_arena = None
+
+        self._gl_executor.shutdown(wait=True)
+
+    def default_code_for_track(self, track: Optional[str] = None) -> str:
+        active_track = track or self.settings.track
+        if active_track == "track_b":
+            return self.examples.get("06_track_b_autonomous_retrieval.py", "def step(drone):\n    pass\n")
+        return self.examples.get("04_track_a_autonomous_hoops.py", "def step(drone):\n    pass\n")
 
     def ensure_team_has_default_drone(self, team_id: str) -> List[Dict[str, Any]]:
         drones = self.db.get_team_drones(team_id)
@@ -105,23 +257,52 @@ class RoomManager:
             return drones
         if self.settings.track == "track_b":
             dcfg = create_default_track_b_drone("drone_1", "Strider-7 Retriever")
-            code = self.examples.get("06_track_b_autonomous_retrieval.py", "def step(drone):\n    pass\n")
         else:
             dcfg = create_default_track_a_drone("drone_1", "Vortex-5 Navigator")
-            code = self.examples.get("04_track_a_autonomous_hoops.py", "def step(drone):\n    pass\n")
+        code = self.default_code_for_track(self.settings.track)
         self.db.save_team_drone(team_id, dcfg.drone_id, dcfg.to_dict(), code)
         return self.db.get_team_drones(team_id)
 
+    def _evict_idle_rooms_sync(self, force_one: bool = False) -> int:
+        now = time.time()
+        evicted = 0
+        candidates: List[Tuple[float, str]] = []
+        for tid, room in list(self.rooms.items()):
+            if room.clients or room.session.status == "running":
+                continue
+            idle_for = now - room.last_active_ts
+            if idle_for >= self.room_idle_ttl_s or force_one:
+                candidates.append((room.last_active_ts, tid))
+
+        candidates.sort(key=lambda pair: pair[0])
+        for _ts, tid in candidates:
+            room = self.rooms.pop(tid, None)
+            if room is not None:
+                try:
+                    room.session.close()
+                except Exception:
+                    logger.exception("Error closing evicted room %s", tid)
+                evicted += 1
+                if force_one:
+                    break
+        return evicted
+
     def get_or_create_team_room(self, team_id: str, rebuild: bool = False) -> ManagedRoom:
         if team_id in self.rooms and not rebuild:
+            self.rooms[team_id].last_active_ts = time.time()
             return self.rooms[team_id]
+
+        if team_id not in self.rooms and len(self.rooms) >= self.max_rooms:
+            self._evict_idle_rooms_sync(force_one=True)
+            if len(self.rooms) >= self.max_rooms:
+                raise RuntimeError(f"Server at active room capacity ({self.max_rooms} rooms).")
 
         old_clients: Set[ConnectedClient] = set()
         if team_id in self.rooms:
             old_clients = set(self.rooms[team_id].clients)
             self.rooms[team_id].session.close()
 
-        stored = self.ensure_team_has_default_drone(team_id)
+        stored = self.ensure_team_has_default_drone(team_id)[: self.settings.max_drones_per_team]
         configs = [DroneConfig.from_dict(item["config"]) for item in stored]
         scripts = {item["drone_id"]: item["code"] for item in stored}
 
@@ -135,41 +316,57 @@ class RoomManager:
             enable_camera_render=self.enable_camera_render,
         )
         room = ManagedRoom(room_id=team_id, team_id=team_id, session=sess, is_final_arena=False)
+        valid_ids = {c.drone_id for c in configs}
+        for client in old_clients:
+            if client.focus_drone_id not in valid_ids:
+                client.focus_drone_id = configs[0].drone_id if configs else None
+            client.dirty = True
         room.clients = old_clients
+        room.mark_dirty()
         self.rooms[team_id] = room
         return room
 
     def load_final_arena(self, team_ids: List[str]) -> ManagedRoom:
-        """Host loads 1 (sequential demo) or multiple teams (simultaneous competition) into Main Competition Arena."""
-        if not team_ids:
+        """Load one or more distinct teams into the shared Main Competition Final Arena."""
+        deduped: List[str] = []
+        seen: Set[str] = set()
+        for raw_tid in team_ids:
+            tid = str(raw_tid).strip()
+            if tid and tid not in seen:
+                seen.add(tid)
+                deduped.append(tid)
+
+        if not deduped:
             raise ValueError("Select at least one team to load into the Main Competition Final Arena.")
 
+        missing = [tid for tid in deduped if not self.db.team_exists(tid)]
+        if missing:
+            raise ValueError(f"Unknown team(s): {', '.join(missing)}")
+
         old_clients: Set[ConnectedClient] = set()
-        if self.final_arena:
+        if self.final_arena is not None:
             old_clients = set(self.final_arena.clients)
             self.final_arena.session.close()
 
         all_configs: List[DroneConfig] = []
         all_scripts: Dict[str, str] = {}
-        palette = ["#00d4ff", "#ff9f1c", "#2ec4b6", "#ff4d6d", "#a855f7", "#eab308"]
 
-        for t_idx, tid in enumerate(team_ids):
+        for t_idx, tid in enumerate(deduped):
             team = self.db.get_team(tid)
             tname = team["name"] if team else tid
             stored = self.ensure_team_has_default_drone(tid)
             for item in stored[: self.settings.max_drones_per_team]:
                 dcfg = DroneConfig.from_dict(item["config"])
-                # Namespace drone_id uniquely across teams in shared arena
                 unique_did = f"{tid}__{dcfg.drone_id}"
                 dcfg.drone_id = unique_did
                 dcfg.name = f"[{tname}] {dcfg.name}"
-                dcfg.color_hex = palette[t_idx % len(palette)]
+                dcfg.color_hex = FINAL_ARENA_PALETTE[t_idx % len(FINAL_ARENA_PALETTE)]
                 all_configs.append(dcfg)
                 all_scripts[unique_did] = item["code"]
 
         sess = SimulationSession(
             session_id="final_arena",
-            team_id=team_ids[0] if len(team_ids) == 1 else "multi_team",
+            team_id=deduped[0] if len(deduped) == 1 else "multi_team",
             drone_configs=all_configs,
             drone_scripts=all_scripts,
             settings=self.settings,
@@ -177,8 +374,14 @@ class RoomManager:
             enable_camera_render=self.enable_camera_render,
         )
         arena = ManagedRoom(room_id="final_arena", team_id=sess.team_id, session=sess, is_final_arena=True)
-        arena.participating_teams = list(team_ids)
+        arena.participating_teams = list(deduped)
+        valid_ids = {c.drone_id for c in all_configs}
+        for client in old_clients:
+            if client.focus_drone_id not in valid_ids:
+                client.focus_drone_id = all_configs[0].drone_id if all_configs else None
+            client.dirty = True
         arena.clients = old_clients
+        arena.mark_dirty()
         self.final_arena = arena
         return arena
 
@@ -187,48 +390,144 @@ class RoomManager:
         merged.update(new_settings_dict)
         self.settings = CompetitionSettings.from_dict(merged)
         self.db.save_competition_settings(self.settings.competition_id, self.settings.to_dict())
-        self.db.add_audit_log(actor, "update_settings", f"Track={self.settings.track}, duration={self.settings.duration_s}s, seed={self.settings.seed}")
-        # Reset idle rooms so they pick up new track/settings on next run
-        for tid, room in list(self.rooms.items()):
-            if room.session.status in ("idle", "completed", "stopped"):
+        self.db.add_audit_log(
+            actor,
+            "update_settings",
+            f"Track={self.settings.track}, duration={self.settings.duration_s}s, seed={self.settings.seed}",
+        )
+        for room in list(self.rooms.values()):
+            if room.session.status in ("idle", "completed", "stopped", "error"):
                 room.session.reset(self.settings)
                 room.result_recorded = False
-        if self.final_arena and self.final_arena.session.status in ("idle", "completed", "stopped"):
+                room.mark_dirty()
+        if self.final_arena and self.final_arena.session.status in ("idle", "completed", "stopped", "error"):
             self.final_arena.session.reset(self.settings)
             self.final_arena.result_recorded = False
+            self.final_arena.mark_dirty()
         return self.settings
+
+    def broadcast_all_event(self, event: str, data: Optional[Dict[str, Any]] = None) -> None:
+        for room in list(self.rooms.values()):
+            room.broadcast_event(event, data)
+        if self.final_arena is not None:
+            self.final_arena.broadcast_event(event, data)
+
+    def broadcast_room_event(self, room_id: str, event: str, data: Optional[Dict[str, Any]] = None) -> None:
+        room = self.get_room_by_id(room_id)
+        if room is not None:
+            room.broadcast_event(event, data)
+
+    async def disconnect_user_from_room(self, user_id: str, room_id: Optional[str], reason: str = "Access revoked") -> None:
+        if not room_id:
+            return
+        room = self.get_room_by_id(room_id)
+        if room is None:
+            return
+        removed = False
+        for client in list(room.clients):
+            if client.user_id == user_id:
+                room.clients.discard(client)
+                await client.close(code=4403, message=reason.encode("utf-8"))
+                removed = True
+        if removed:
+            room.broadcast_event("viewers_changed", {"viewers": room.viewer_names()})
+
+    async def disconnect_token(self, token: str, reason: str = "Signed out") -> None:
+        if not token:
+            return
+        all_rooms: List[ManagedRoom] = list(self.rooms.values())
+        if self.final_arena is not None:
+            all_rooms.append(self.final_arena)
+        for room in all_rooms:
+            removed = False
+            for client in list(room.clients):
+                if client.token == token:
+                    room.clients.discard(client)
+                    await client.close(code=4401, message=reason.encode("utf-8"))
+                    removed = True
+            if removed:
+                room.broadcast_event("viewers_changed", {"viewers": room.viewer_names()})
+
+    def _compute_team_rank_metric(self, score: float, completion_time_s: Optional[float], energy_wh: float) -> float:
+        formula = self.settings.ranking_formula
+        if formula == "time_weighted":
+            t_bonus = max(0.0, self.settings.duration_s - (completion_time_s or self.settings.duration_s)) * 3.0
+            return round(score + t_bonus, 2)
+        if formula == "efficiency_weighted":
+            eff = max(0.0, 100.0 - energy_wh * 4.0)
+            return round(score + eff, 2)
+        return round(score, 2)
 
     def record_room_result_if_needed(self, room: ManagedRoom, actor_user: Optional[Dict[str, Any]] = None) -> None:
         if room.result_recorded or room.session.scorer is None or room.session.sim_time < 0.2:
             return
         st = room.session.scorer.state
-        rank_metric = room.session.scorer.compute_rank_metric()
+        score_dict = st.to_dict()
+        per_team = score_dict.get("per_team") if isinstance(score_dict, dict) else None
+        default_rank_metric = room.session.scorer.compute_rank_metric()
+
         for tid in room.participating_teams:
             team = self.db.get_team(tid)
             tname = team["name"] if team else tid
-            self.db.record_result({
-                "competition_id": self.settings.competition_id,
-                "team_id": tid,
-                "team_name": tname,
-                "user_id": actor_user["user_id"] if actor_user else None,
-                "username": actor_user["username"] if actor_user else None,
-                "track": st.track,
-                "is_final_arena": room.is_final_arena,
-                "score": st.total_score,
-                "rank_metric": rank_metric,
-                "hoops_completed": st.hoops_completed,
-                "hoops_total": st.hoops_total,
-                "objects_discovered": st.objects_discovered,
-                "objects_picked_up": st.objects_picked_up,
-                "objects_delivered": st.objects_delivered,
-                "objects_total": st.objects_total,
-                "collisions": st.collisions,
-                "crashes": st.crashes,
-                "completion_time_s": st.completion_time_s,
-                "duration_s": self.settings.duration_s,
-                "energy_wh": st.energy_used_wh,
-                "completed": st.completed,
-            })
+            ts = per_team.get(tid) if (room.is_final_arena and isinstance(per_team, dict)) else None
+
+            if isinstance(ts, dict):
+                t_score = float(ts.get("total_score", ts.get("score", 0.0)))
+                t_energy = float(ts.get("energy_used_wh", ts.get("energy_wh", 0.0)))
+                t_comp_t = ts.get("completion_time_s")
+                t_rank = float(
+                    ts["rank_metric"]
+                    if "rank_metric" in ts
+                    else self._compute_team_rank_metric(t_score, t_comp_t, t_energy)
+                )
+                entry = {
+                    "competition_id": self.settings.competition_id,
+                    "team_id": tid,
+                    "team_name": tname,
+                    "user_id": actor_user["user_id"] if actor_user else None,
+                    "username": actor_user["username"] if actor_user else None,
+                    "track": st.track,
+                    "is_final_arena": room.is_final_arena,
+                    "score": t_score,
+                    "rank_metric": t_rank,
+                    "hoops_completed": int(ts.get("hoops_completed", 0)),
+                    "hoops_total": int(ts.get("hoops_total", st.hoops_total)),
+                    "objects_discovered": int(ts.get("objects_discovered", 0)),
+                    "objects_picked_up": int(ts.get("objects_picked_up", 0)),
+                    "objects_delivered": int(ts.get("objects_delivered", 0)),
+                    "objects_total": int(ts.get("objects_total", st.objects_total)),
+                    "collisions": int(ts.get("collisions", 0)),
+                    "crashes": int(ts.get("crashes", 0)),
+                    "completion_time_s": t_comp_t,
+                    "duration_s": self.settings.duration_s,
+                    "energy_wh": t_energy,
+                    "completed": bool(ts.get("completed", False)),
+                }
+            else:
+                entry = {
+                    "competition_id": self.settings.competition_id,
+                    "team_id": tid,
+                    "team_name": tname,
+                    "user_id": actor_user["user_id"] if actor_user else None,
+                    "username": actor_user["username"] if actor_user else None,
+                    "track": st.track,
+                    "is_final_arena": room.is_final_arena,
+                    "score": st.total_score,
+                    "rank_metric": default_rank_metric,
+                    "hoops_completed": st.hoops_completed,
+                    "hoops_total": st.hoops_total,
+                    "objects_discovered": st.objects_discovered,
+                    "objects_picked_up": st.objects_picked_up,
+                    "objects_delivered": st.objects_delivered,
+                    "objects_total": st.objects_total,
+                    "collisions": st.collisions,
+                    "crashes": st.crashes,
+                    "completion_time_s": st.completion_time_s,
+                    "duration_s": self.settings.duration_s,
+                    "energy_wh": st.energy_used_wh,
+                    "completed": st.completed,
+                }
+            self.db.record_result(entry)
         room.result_recorded = True
 
     def get_room_by_id(self, room_id: str) -> Optional[ManagedRoom]:
@@ -236,60 +535,220 @@ class RoomManager:
             return self.final_arena
         return self.rooms.get(room_id)
 
+    def render_for_client_sync(
+        self,
+        session: SimulationSession,
+        view_mode: str,
+        focus_drone_id: Optional[str],
+        azimuth: float,
+        elevation: float,
+        distance: float,
+        jpeg_quality: int = 76,
+        width: int = 640,
+        height: int = 380,
+    ) -> Optional[str]:
+        """Render a frame with per-client camera/focus overrides (compatible pre- and post-merge)."""
+        if not self.enable_camera_render or view_mode == "lidar":
+            return None
+
+        try:
+            if _SUPPORTS_CAMERA_OVERRIDES:
+                return session.render_view_jpeg_b64(
+                    view_mode,
+                    width=width,
+                    height=height,
+                    focus_drone_id=focus_drone_id,
+                    azimuth=azimuth,
+                    elevation=elevation,
+                    distance=distance,
+                    jpeg_quality=jpeg_quality,
+                )
+
+            # Pre-merge fallback: apply client camera state inside session lock and restore afterward
+            mapped_mode = "drone_fpv" if view_mode == "drone_fpv_secondary" else view_mode
+            with session._lock:
+                orig_focus = session.focus_drone_id
+                orig_az = session.orbit_azimuth
+                orig_el = session.orbit_elevation
+                orig_dist = session.orbit_distance
+                try:
+                    if focus_drone_id and session.world and focus_drone_id in session.world.drones:
+                        session.focus_drone_id = focus_drone_id
+                    session.orbit_azimuth = azimuth
+                    session.orbit_elevation = elevation
+                    session.orbit_distance = distance
+                    return session.render_view_jpeg_b64(mapped_mode, width, height)
+                finally:
+                    session.focus_drone_id = orig_focus
+                    session.orbit_azimuth = orig_az
+                    session.orbit_elevation = orig_el
+                    session.orbit_distance = orig_dist
+        except Exception:
+            logger.exception("Camera render failed for view '%s' (returning null frame)", view_mode)
+            return None
+
+    async def build_initial_frame(self, room: ManagedRoom, client: ConnectedClient) -> Dict[str, Any]:
+        """Render and build the immediate first sim_frame for a newly subscribed client."""
+        focus = client.focus_drone_id or room.session.focus_drone_id
+        frame_b64 = await self.run_in_gl(
+            self.render_for_client_sync,
+            room.session,
+            client.view_mode,
+            focus,
+            client.orbit_azimuth,
+            client.orbit_elevation,
+            client.orbit_distance,
+            client.jpeg_quality,
+        )
+        tel = await self.run_in_gl(room.session.get_telemetry, client.role == "host")
+        client.dirty = False
+        client.last_sent_ts = time.monotonic()
+        viewers = sorted(set(room.viewer_names()) | {client.username})
+        return {
+            "type": "sim_frame",
+            "room_id": room.room_id,
+            "is_final_arena": room.is_final_arena,
+            "view_mode": client.view_mode,
+            "focus_drone_id": focus,
+            "frame_b64": frame_b64,
+            "telemetry": tel,
+            "viewers": viewers,
+            "seq": room.seq,
+        }
+
     async def _tick_loop(self) -> None:
-        """Authoritative simulation loop stepping all active sessions and streaming updates at ~15 Hz."""
+        """Step active simulations on the GL thread and push dirty/running frames without idle flooding."""
+        tick_period = 1.0 / self.stream_fps
         while self._running:
             t0 = time.perf_counter()
+            now_mono = time.monotonic()
             all_rooms: List[ManagedRoom] = list(self.rooms.values())
             if self.final_arena is not None:
                 all_rooms.append(self.final_arena)
 
             for room in all_rooms:
                 try:
-                    if room.session.status == "running":
-                        # Step ~12 substeps * 4ms = 48ms simulated time per tick (~1x real-time)
+                    is_running = room.session.status == "running"
+                    if is_running:
                         await self.run_in_gl(room.session.step_physics, 12)
                         room.last_active_ts = time.time()
+                        room.dirty = True
                         if room.session.status == "completed":
                             self.record_room_result_if_needed(room)
+                            room.broadcast_event(
+                                "status_changed",
+                                {"status": "completed", "sim_time": round(room.session.sim_time, 2)},
+                            )
 
-                    # Broadcast authoritative telemetry & rendered JPEG frame to subscribed WS clients
                     if room.clients:
-                        await self._broadcast_room(room)
+                        due: List[ConnectedClient] = []
+                        for client in list(room.clients):
+                            if client._closed or client.ws.closed:
+                                room.clients.discard(client)
+                                continue
+                            if client.dirty or room.dirty:
+                                if not is_running or client.dirty or (now_mono - client.last_sent_ts) >= (1.0 / client.stream_fps) - 0.005:
+                                    due.append(client)
+                        if due:
+                            await self._broadcast_room(room, due, now_mono)
+                            if not is_running:
+                                room.dirty = False
+                        elif not is_running:
+                            room.dirty = False
+                    else:
+                        room.dirty = False
                 except Exception:
-                    pass
+                    logger.exception("Error stepping/broadcasting room %s", room.room_id)
+
+            # Periodically evict long-idle rooms and expired auth sessions
+            now_wall = time.time()
+            if now_wall - self._last_reap_ts >= 30.0:
+                self._last_reap_ts = now_wall
+                try:
+                    evicted = await self.run_in_gl(self._evict_idle_rooms_sync, False)
+                    if evicted:
+                        logger.info("Evicted %d idle simulation room(s)", evicted)
+                    self.db.prune_expired_sessions()
+                except Exception:
+                    logger.exception("Error during idle room/session cleanup")
 
             elapsed = time.perf_counter() - t0
-            await asyncio.sleep(max(0.015, 0.065 - elapsed))
+            await asyncio.sleep(max(0.012, tick_period - elapsed))
 
-    async def _broadcast_room(self, room: ManagedRoom) -> None:
-        dead: List[ConnectedClient] = []
-        # Render each unique requested camera view only once per room tick (on dedicated GL thread)
-        views_needed = {c.view_mode for c in room.clients}
-        rendered: Dict[str, Optional[str]] = {}
-        if self.enable_camera_render:
-            for vm in views_needed:
-                if vm != "lidar":
-                    rendered[vm] = await self.run_in_gl(room.session.render_view_jpeg_b64, vm, 640, 380)
+    async def _broadcast_room(
+        self,
+        room: ManagedRoom,
+        due_clients: List[ConnectedClient],
+        now_mono: float,
+    ) -> None:
+        # Deduplicate camera renders across clients sharing the same view/focus/orbit/quality
+        render_keys: Dict[Tuple[Any, ...], Tuple[str, Optional[str], float, float, float, int]] = {}
+        client_keys: Dict[ConnectedClient, Tuple[Any, ...]] = {}
 
-        tel_part = room.session.get_telemetry(include_privileged_host_info=False)
-        tel_host = None
-        if any(c.role == "host" for c in room.clients):
-            tel_host = room.session.get_telemetry(include_privileged_host_info=True)
+        for client in due_clients:
+            focus = client.focus_drone_id or room.session.focus_drone_id
+            if client.view_mode == "third_person":
+                key: Tuple[Any, ...] = (
+                    client.view_mode,
+                    focus,
+                    round(client.orbit_azimuth, 1),
+                    round(client.orbit_elevation, 1),
+                    round(client.orbit_distance, 2),
+                    client.jpeg_quality,
+                )
+            elif client.view_mode in ("drone_fpv", "drone_fpv_secondary"):
+                key = (client.view_mode, focus, client.jpeg_quality)
+            elif client.view_mode == "top_down":
+                key = (client.view_mode, client.jpeg_quality)
+            else:
+                key = ("lidar",)
+            client_keys[client] = key
+            if key not in render_keys and client.view_mode != "lidar":
+                render_keys[key] = (
+                    client.view_mode,
+                    focus,
+                    client.orbit_azimuth,
+                    client.orbit_elevation,
+                    client.orbit_distance,
+                    client.jpeg_quality,
+                )
 
-        for client in list(room.clients):
+        rendered: Dict[Tuple[Any, ...], Optional[str]] = {}
+        if self.enable_camera_render and render_keys:
+            for key, (vm, focus, az, el, dist, qual) in render_keys.items():
+                rendered[key] = await self.run_in_gl(
+                    self.render_for_client_sync,
+                    room.session,
+                    vm,
+                    focus,
+                    az,
+                    el,
+                    dist,
+                    qual,
+                )
+
+        need_part = any(c.role != "host" for c in due_clients)
+        need_host = any(c.role == "host" for c in due_clients)
+        tel_part = await self.run_in_gl(room.session.get_telemetry, False) if need_part else None
+        tel_host = await self.run_in_gl(room.session.get_telemetry, True) if need_host else None
+
+        room.seq += 1
+        viewers = room.viewer_names()
+
+        for client in due_clients:
+            focus = client.focus_drone_id or room.session.focus_drone_id
+            key = client_keys[client]
             payload = {
                 "type": "sim_frame",
                 "room_id": room.room_id,
                 "is_final_arena": room.is_final_arena,
                 "view_mode": client.view_mode,
-                "frame_b64": rendered.get(client.view_mode),
+                "focus_drone_id": focus,
+                "frame_b64": rendered.get(key),
                 "telemetry": tel_host if client.role == "host" else tel_part,
-                "viewers": [c.username for c in room.clients],
+                "viewers": viewers,
+                "seq": room.seq,
             }
-            try:
-                await client.ws.send_json(payload)
-            except Exception:
-                dead.append(client)
-        for d in dead:
-            room.clients.discard(d)
+            client.enqueue_frame(payload)
+            client.dirty = False
+            client.last_sent_ts = now_mono

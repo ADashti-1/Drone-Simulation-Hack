@@ -1,16 +1,19 @@
-"""Phases 7, 8 & 9 Tests: Multiplayer team rooms, shared authoritative simulation,
-team isolation, Host Control Panel permissions, Main Final Arena, and persistent leaderboard.
+"""Phases 7, 8 & 9 Tests: Multiplayer team rooms, web/remote server communication,
+CORS, auth hardening, WebSocket protocol, multi-drone fleet code routing, Host Control Panel,
+Main Final Arena, and persistent leaderboard.
 """
 
 import asyncio
 import os
+import sqlite3
 import tempfile
 import unittest
 
 from aiohttp.test_utils import TestClient, TestServer
 
 from dronesim.competition.database import HackathonDatabase
-from dronesim.server.app import create_app
+from dronesim.server.app import APP_DB_KEY, create_app
+from dronesim.server.config import ServerConfig
 
 
 class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
@@ -63,10 +66,8 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
         team_b = (await r_tb.json())["team"]
 
         # 3. Verify strict team isolation & host-only access control
-        # Participant cannot access Host Control Panel
         r_forbid_host = await self.client.get("/api/host/overview", headers=h_alice)
         self.assertEqual(r_forbid_host.status, 403)
-        # Team Beta cannot view Team Alpha's private WebSocket room
         r_forbid_ws = await self.client.get(f"/ws/room/{team_a['team_id']}?token={charlie['token']}")
         self.assertEqual(r_forbid_ws.status, 403)
 
@@ -99,7 +100,7 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
                 r_stop = await self.client.post("/api/sim/stop", headers=h_alice)
                 self.assertEqual(r_stop.status, 200)
 
-        # 5. Host inspects all teams, configures competition settings, and runs Final Shared Arena with BOTH teams!
+        # 5. Host inspects all teams, configures competition settings, and runs Final Shared Arena with BOTH teams
         r_ov = await self.client.get("/api/host/overview", headers=h_host)
         self.assertEqual(r_ov.status, 200)
         ov = await r_ov.json()
@@ -111,7 +112,6 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
         insp = await r_insp.json()
         self.assertIn("host_ground_truth", insp["telemetry"])
 
-        # Host updates competition settings without touching code
         r_cfg = await self.client.post(
             "/api/host/settings",
             json={"num_hoops": 5, "duration_s": 90.0, "seed": 314},
@@ -120,14 +120,15 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_cfg.status, 200)
         self.assertEqual((await r_cfg.json())["settings"]["num_hoops"], 5)
 
-        # Load BOTH teams simultaneously into Main Competition Final Arena
+        # Load BOTH teams simultaneously (with duplicate entry to test deduplication)
         r_fload = await self.client.post(
             "/api/host/final-arena/load",
-            json={"team_ids": [team_a["team_id"], team_b["team_id"]]},
+            json={"team_ids": [team_a["team_id"], team_b["team_id"], team_a["team_id"]]},
             headers=h_host,
         )
         self.assertEqual(r_fload.status, 200)
         fload = await r_fload.json()
+        self.assertEqual(fload["participating_teams"], [team_a["team_id"], team_b["team_id"]])
         self.assertEqual(len(fload["telemetry"]["drones"]), 2)
 
         r_fstart = await self.client.post("/api/host/final-arena/control", json={"action": "start"}, headers=h_host)
@@ -137,7 +138,7 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(r_fstop.status, 200)
 
         # 6. Verify Leaderboard sorting & persistence across fresh DB instance
-        db_direct: HackathonDatabase = self.app["db"]
+        db_direct: HackathonDatabase = self.app[APP_DB_KEY]
         db_direct.record_result({
             "team_id": team_a["team_id"],
             "team_name": "Team Alpha",
@@ -172,11 +173,310 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(lb[0]["rank"], 1)
         self.assertEqual(lb[1]["team_name"], "Team Alpha")
 
-        # Persistence check: re-open fresh HackathonDatabase on same SQLite file
         db_reloaded = HackathonDatabase(self.db_path)
         lb2 = db_reloaded.get_leaderboard(track="track_a", mode="team")
         self.assertEqual(len(lb2), 2)
         self.assertEqual(lb2[0]["team_name"], "Team Beta")
+
+    async def test_web_cors_discovery_headers_and_input_validation(self):
+        # CORS preflight
+        r_opt = await self.client.options(
+            "/api/health",
+            headers={"Origin": "https://remote-client.example.com", "Access-Control-Request-Method": "GET"},
+        )
+        self.assertEqual(r_opt.status, 204)
+        self.assertEqual(r_opt.headers.get("Access-Control-Allow-Origin"), "*")
+        self.assertIn("Authorization", r_opt.headers.get("Access-Control-Allow-Headers", ""))
+
+        # Enriched /api/health & /api/server/info
+        r_h = await self.client.get("/api/health", headers={"Origin": "https://remote-client.example.com"})
+        self.assertEqual(r_h.status, 200)
+        self.assertEqual(r_h.headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(r_h.headers.get("Access-Control-Allow-Origin"), "*")
+        h_data = await r_h.json()
+        for key in ("status", "version", "track", "camera_render", "max_drones_per_team", "permitted_libraries", "active_rooms", "uptime_s"):
+            self.assertIn(key, h_data)
+
+        r_info = await self.client.get("/api/server/info")
+        self.assertEqual(r_info.status, 200)
+        info = await r_info.json()
+        self.assertEqual(info["ws_path"], "/ws/room/{room_id}")
+        self.assertTrue(info["cors_enabled"])
+
+        # Favicon returns 204 instead of 404
+        r_fav = await self.client.get("/favicon.ico")
+        self.assertIn(r_fav.status, (200, 204))
+
+        # Malformed JSON returns clean 400 JSON (not 500)
+        r_bad = await self.client.post("/api/auth/login", data="{not-json", headers={"Content-Type": "application/json"})
+        self.assertEqual(r_bad.status, 400)
+        self.assertIn("error", await r_bad.json())
+
+        # Host validation: out-of-bounds settings & nonexistent team control
+        host = await self._login("host", "host123")
+        h_host = {"Authorization": f"Bearer {host['token']}"}
+
+        r_bad_set = await self.client.post("/api/host/settings", json={"timestep_s": 0.0}, headers=h_host)
+        self.assertEqual(r_bad_set.status, 400)
+
+        r_no_team = await self.client.post("/api/host/room/team_does_not_exist/control", json={"action": "start"}, headers=h_host)
+        self.assertEqual(r_no_team.status, 404)
+
+        r_bad_final = await self.client.post("/api/host/final-arena/load", json={"team_ids": ["team_missing"]}, headers=h_host)
+        self.assertEqual(r_bad_final.status, 400)
+
+    async def test_auth_scrypt_legacy_upgrade_logout_and_ws_eviction(self):
+        # Register stores scrypt hash
+        u = await self._register("scrypt_user", "secret123")
+        conn = sqlite3.connect(self.db_path)
+        pw_hash = conn.execute("SELECT password_hash FROM users WHERE username = 'scrypt_user'").fetchone()[0]
+        self.assertTrue(pw_hash.startswith("scrypt$"))
+
+        # Insert legacy SHA-256 hash and confirm login succeeds + upgrades to scrypt
+        legacy_hash = HackathonDatabase._legacy_sha256_hash("legacy_pw")
+        conn.execute(
+            "INSERT INTO users (user_id, username, role, password_hash, team_id, created_at) VALUES (?, ?, 'participant', ?, NULL, 1.0)",
+            ("usr_legacy", "legacy_user", legacy_hash),
+        )
+        conn.commit()
+
+        leg = await self._login("legacy_user", "legacy_pw")
+        self.assertTrue(leg["token"])
+        upgraded_hash = conn.execute("SELECT password_hash FROM users WHERE username = 'legacy_user'").fetchone()[0]
+        conn.close()
+        self.assertTrue(upgraded_hash.startswith("scrypt$"))
+
+        # Logout revokes token AND evicts active WS
+        headers = {"Authorization": f"Bearer {u['token']}"}
+        team = (await (await self.client.post("/api/teams/create", json={"name": "EvictTeam"}, headers=headers)).json())["team"]
+
+        async with self.client.ws_connect(f"/ws/room/{team['team_id']}?token={u['token']}") as ws:
+            first = await ws.receive_json()
+            self.assertEqual(first["type"], "sim_frame")
+            r_out = await self.client.post("/api/auth/logout", headers=headers)
+            self.assertEqual(r_out.status, 200)
+            # Token should now be rejected on HTTP
+            r_me = await self.client.get("/api/auth/me", headers=headers)
+            self.assertEqual(r_me.status, 401)
+            # WS should be closed by server
+            close_msg = await asyncio.wait_for(ws.receive(), timeout=2.0)
+            self.assertIn(close_msg.type.name, ("CLOSE", "CLOSING", "CLOSED"))
+
+    async def test_multi_drone_default_track_code_apply_to_all_and_limits(self):
+        host = await self._login("host", "host123")
+        h_host = {"Authorization": f"Bearer {host['token']}"}
+
+        # Tighten max_teams=2 and max_drones_per_team=2
+        r_set = await self.client.post(
+            "/api/host/settings",
+            json={"max_teams": 2, "max_drones_per_team": 2, "track": "track_a"},
+            headers=h_host,
+        )
+        self.assertEqual(r_set.status, 200)
+
+        u1 = await self._register("pilot1")
+        h1 = {"Authorization": f"Bearer {u1['token']}"}
+        r_t1 = await self.client.post("/api/teams/create", json={"name": "FleetOne"}, headers=h1)
+        self.assertEqual(r_t1.status, 200)
+
+        # Fetch drone_1 config and add drone_2 with empty code -> MUST receive Track A objective script!
+        drones = (await (await self.client.get("/api/team/drones", headers=h1)).json())["drones"]
+        self.assertEqual(len(drones), 1)
+        cfg2 = dict(drones[0]["config"])
+        cfg2["drone_id"] = "drone_2"
+        cfg2["name"] = "Wingman 2"
+
+        # Invalid drone_id with '__' rejected with 400
+        bad_cfg = dict(cfg2, drone_id="bad__id")
+        r_bad_id = await self.client.post("/api/team/drones", json={"config": bad_cfg, "code": ""}, headers=h1)
+        self.assertEqual(r_bad_id.status, 400)
+
+        # Valid drone_2 with empty code receives Track A hoop navigation script, NEVER 01_basic_stabilization
+        r_add2 = await self.client.post("/api/team/drones", json={"config": cfg2, "code": ""}, headers=h1)
+        self.assertEqual(r_add2.status, 200)
+        drones2 = (await (await self.client.get("/api/team/drones", headers=h1)).json())["drones"]
+        self.assertEqual(len(drones2), 2)
+        d2 = next(d for d in drones2 if d["drone_id"] == "drone_2")
+        self.assertIn("_detect_hoop", d2["code"])
+        self.assertNotIn("Basic Autonomous Takeoff", d2["code"])
+
+        # Adding a 3rd drone exceeds max_drones_per_team=2
+        cfg3 = dict(cfg2, drone_id="drone_3", name="Wingman 3")
+        r_add3 = await self.client.post("/api/team/drones", json={"config": cfg3, "code": ""}, headers=h1)
+        self.assertEqual(r_add3.status, 400)
+
+        # apply_to_all updates both drones atomically
+        shared_code = "def step(drone):\n    drone.set_motor_commands(0.5, 0.5, 0.5, 0.5)\n"
+        r_all = await self.client.post(
+            "/api/team/drones",
+            json={"config": drones2[0]["config"], "code": shared_code, "apply_to_all": True},
+            headers=h1,
+        )
+        self.assertEqual(r_all.status, 200)
+        all_data = await r_all.json()
+        self.assertEqual(set(all_data["updated_drones"]), {"drone_1", "drone_2"})
+        drones_after = (await (await self.client.get("/api/team/drones", headers=h1)).json())["drones"]
+        self.assertTrue(all(d["code"] == shared_code for d in drones_after))
+
+        # Structured code diagnostics
+        r_val = await self.client.post(
+            "/api/code/validate",
+            json={"code": "import os\ndef step(drone):\n    pass\n"},
+            headers=h1,
+        )
+        self.assertEqual(r_val.status, 200)
+        vdata = await r_val.json()
+        self.assertFalse(vdata["valid"])
+        self.assertGreaterEqual(len(vdata["diagnostics"]), 1)
+        self.assertEqual(vdata["diagnostics"][0]["line"], 1)
+
+        # Enforce max_teams=2
+        u2 = await self._register("pilot2")
+        u3 = await self._register("pilot3")
+        r_t2 = await self.client.post("/api/teams/create", json={"name": "FleetTwo"}, headers={"Authorization": f"Bearer {u2['token']}"})
+        self.assertEqual(r_t2.status, 200)
+        r_t3 = await self.client.post("/api/teams/create", json={"name": "FleetThree"}, headers={"Authorization": f"Bearer {u3['token']}"})
+        self.assertEqual(r_t3.status, 400)
+
+    async def test_ws_first_frame_auth_ping_per_client_focus_and_resilience(self):
+        u1 = await self._register("ws_alice")
+        u2 = await self._register("ws_bob")
+        h1 = {"Authorization": f"Bearer {u1['token']}"}
+        h2 = {"Authorization": f"Bearer {u2['token']}"}
+
+        team = (await (await self.client.post("/api/teams/create", json={"name": "WSTeam"}, headers=h1)).json())["team"]
+        await self.client.post("/api/teams/join", json={"invite_code": team["invite_code"]}, headers=h2)
+
+        # Add a second drone so clients can focus independently
+        drones = (await (await self.client.get("/api/team/drones", headers=h1)).json())["drones"]
+        cfg2 = dict(drones[0]["config"], drone_id="drone_2", name="Drone Two")
+        await self.client.post("/api/team/drones", json={"config": cfg2, "code": ""}, headers=h1)
+
+        # Bad token via first-frame auth gets structured error and closes
+        async with self.client.ws_connect(f"/ws/room/{team['team_id']}") as ws_bad:
+            await ws_bad.send_json({"type": "auth", "token": "bogus_token"})
+            err = await ws_bad.receive_json()
+            self.assertEqual(err["type"], "error")
+            self.assertEqual(err["code"], "unauthorized")
+
+        # Valid first-frame auth + ping/pong + malformed JSON recovery + per-client focus
+        async with self.client.ws_connect(f"/ws/room/{team['team_id']}") as ws1:
+            await ws1.send_json({"type": "auth", "token": u1["token"], "view_mode": "third_person"})
+            auth_ok = await ws1.receive_json()
+            self.assertEqual(auth_ok["type"], "auth_ok")
+            init1 = await ws1.receive_json()
+            self.assertEqual(init1["type"], "sim_frame")
+
+            # Ping / pong
+            await ws1.send_json({"type": "ping", "ts": 12345})
+            pong = await ws1.receive_json()
+            self.assertEqual(pong["type"], "pong")
+            self.assertEqual(pong["ts"], 12345)
+
+            # Malformed JSON does NOT kill the connection
+            await ws1.send_str("not valid json {{{")
+            err_msg = await ws1.receive_json()
+            self.assertEqual(err_msg["type"], "error")
+            self.assertEqual(err_msg["code"], "bad_json")
+
+            # Connect second teammate and focus different drones independently
+            async with self.client.ws_connect(f"/ws/room/{team['team_id']}") as ws2:
+                await ws2.send_json({"type": "auth", "token": u2["token"], "view_mode": "drone_fpv_secondary"})
+                self.assertEqual((await ws2.receive_json())["type"], "auth_ok")
+                init2 = await ws2.receive_json()
+                self.assertEqual(init2["view_mode"], "drone_fpv_secondary")
+
+                await ws1.send_json({"type": "focus_drone", "drone_id": "drone_1"})
+                await ws2.send_json({"type": "focus_drone", "drone_id": "drone_2"})
+
+                # Drain until each receives its focused sim_frame
+                async def _wait_for_focus(ws, expected_did):
+                    for _ in range(10):
+                        m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                        if m.get("type") == "sim_frame" and m.get("focus_drone_id") == expected_did:
+                            return m
+                    self.fail(f"Never received sim_frame focused on {expected_did}")
+
+                f1 = await _wait_for_focus(ws1, "drone_1")
+                f2 = await _wait_for_focus(ws2, "drone_2")
+                self.assertEqual(f1["focus_drone_id"], "drone_1")
+                self.assertEqual(f2["focus_drone_id"], "drone_2")
+
+                # Leaving team evicts ws2 immediately
+                await self.client.post("/api/teams/leave", headers=h2)
+                closed = False
+                for _ in range(6):
+                    m = await asyncio.wait_for(ws2.receive(), timeout=2.0)
+                    if m.type.name in ("CLOSE", "CLOSING", "CLOSED"):
+                        closed = True
+                        break
+                self.assertTrue(closed)
+
+    async def test_ws_events_needs_restart_track_b_default_and_per_team_result(self):
+        host = await self._login("host", "host123")
+        h_host = {"Authorization": f"Bearer {host['token']}"}
+
+        # Switch to Track B and verify new drones default to Track B retrieval script
+        r_set = await self.client.post("/api/host/settings", json={"track": "track_b"}, headers=h_host)
+        self.assertEqual(r_set.status, 200)
+
+        u = await self._register("tb_pilot")
+        hu = {"Authorization": f"Bearer {u['token']}"}
+        team = (await (await self.client.post("/api/teams/create", json={"name": "TrackBTeam"}, headers=hu)).json())["team"]
+        drones = (await (await self.client.get("/api/team/drones", headers=hu)).json())["drones"]
+        cfg2 = dict(drones[0]["config"], drone_id="drone_2", name="Retriever 2")
+        r_add = await self.client.post("/api/team/drones", json={"config": cfg2, "code": ""}, headers=hu)
+        self.assertEqual(r_add.status, 200)
+        drones2 = (await (await self.client.get("/api/team/drones", headers=hu)).json())["drones"]
+        d2 = next(d for d in drones2 if d["drone_id"] == "drone_2")
+        self.assertIn("gripper", d2["code"].lower())
+        self.assertNotIn("Basic Autonomous Takeoff", d2["code"])
+
+        # Saving while simulation is running returns needs_restart=True and emits fleet_updated WS event
+        async with self.client.ws_connect(f"/ws/room/{team['team_id']}") as ws:
+            await ws.send_json({"type": "auth", "token": u["token"]})
+            self.assertEqual((await ws.receive_json())["type"], "auth_ok")
+            self.assertEqual((await ws.receive_json())["type"], "sim_frame")
+
+            # Start via WS sim_control
+            await ws.send_json({"type": "sim_control", "action": "start"})
+            got_running = False
+            for _ in range(10):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "room_event" and m.get("event") == "status_changed" and m["data"].get("status") == "running":
+                    got_running = True
+                    break
+            self.assertTrue(got_running)
+
+            # Save code while running -> needs_restart=True
+            r_save = await self.client.post(
+                "/api/team/drones",
+                json={"config": drones2[0]["config"], "code": "def step(drone):\n    pass\n"},
+                headers=hu,
+            )
+            self.assertEqual(r_save.status, 200)
+            self.assertTrue((await r_save.json())["needs_restart"])
+
+            got_fleet_evt = False
+            for _ in range(12):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "room_event" and m.get("event") == "fleet_updated":
+                    self.assertTrue(m["data"]["needs_restart"])
+                    got_fleet_evt = True
+                    break
+            self.assertTrue(got_fleet_evt)
+
+            await ws.send_json({"type": "sim_control", "action": "stop"})
+
+    async def test_config_from_env_and_args(self):
+        cfg = ServerConfig.from_env_and_args(["--host", "0.0.0.0", "--port", "9090", "--no-render", "--trust-proxy", "--fps", "12"])
+        self.assertEqual(cfg.host, "0.0.0.0")
+        self.assertEqual(cfg.port, 9090)
+        self.assertFalse(cfg.enable_camera_render)
+        self.assertTrue(cfg.trust_proxy)
+        self.assertEqual(cfg.stream_fps, 12.0)
+        self.assertTrue(cfg.is_public_bind)
+        self.assertTrue(cfg.using_default_host_password)
 
 
 if __name__ == "__main__":

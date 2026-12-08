@@ -2,19 +2,42 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
+import logging
+import math
 import os
-from typing import Any, Dict, List, Optional
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
 
 from aiohttp import WSMsgType, web
 
-from ..autonomy.runner import validate_participant_code
+from ..autonomy import runner as autonomy_runner
 from ..competition.database import HackathonDatabase
 from ..hardware.catalog import serialize_catalog
 from ..hardware.config import DroneConfig, build_standard_wiring
 from ..hardware.validator import validate_drone_config
-from .room_manager import ConnectedClient, RoomManager
+from .config import SERVER_VERSION, ServerConfig
+from .middleware import (
+    make_cors_middleware,
+    make_json_error_middleware,
+    make_rate_limit_middleware,
+    make_security_cache_middleware,
+)
+from .room_manager import VALID_VIEW_MODES, ConnectedClient, ManagedRoom, RoomManager
+
+logger = logging.getLogger("dronesim.server")
 
 FRONTEND_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "frontend"))
+APP_CONFIG_KEY = web.AppKey("config", ServerConfig)
+APP_DB_KEY = web.AppKey("db", HackathonDatabase)
+APP_RM_KEY = web.AppKey("rm", RoomManager)
+_DRONE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$")
+_LINE_RE = re.compile(r"\bline\s+(\d+)\b", re.IGNORECASE)
+_VALID_SIM_ACTIONS = frozenset({"start", "pause", "resume", "stop", "reset"})
+_VALID_TRACKS = frozenset({"track_a", "track_b"})
+_VALID_RANKING_FORMULAS = frozenset({"score_primary", "time_weighted", "efficiency_weighted"})
 
 
 def _get_token(request: web.Request) -> str:
@@ -25,7 +48,7 @@ def _get_token(request: web.Request) -> str:
 
 
 def _require_user(request: web.Request) -> Dict[str, Any]:
-    db: HackathonDatabase = request.app["db"]
+    db: HackathonDatabase = request.app[APP_DB_KEY]
     user = db.get_user_by_token(_get_token(request))
     if not user:
         raise web.HTTPUnauthorized(text="Authentication required")
@@ -45,15 +68,200 @@ def _require_team(user: Dict[str, Any]) -> str:
     return str(user["team_id"])
 
 
-def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = True) -> web.Application:
-    app = web.Application(client_max_size=4 * 1024 * 1024)
-    db = HackathonDatabase(db_path)
-    db.ensure_default_host("host", "host123")
-    rm = RoomManager(db, enable_camera_render=enable_camera_render)
-    app["db"] = db
-    app["rm"] = rm
+async def _read_json(request: web.Request) -> Dict[str, Any]:
+    try:
+        data = await request.json()
+    except Exception:
+        raise web.HTTPBadRequest(text="Invalid JSON request body")
+    if not isinstance(data, dict):
+        raise web.HTTPBadRequest(text="JSON body must be an object")
+    return data
+
+
+def _validate_drone_id(drone_id: str) -> str:
+    did = str(drone_id or "").strip()
+    if not _DRONE_ID_RE.match(did) or "__" in did:
+        raise web.HTTPBadRequest(
+            text="Invalid drone_id: use 1-48 alphanumeric, '_' or '-' characters without '__'."
+        )
+    return did
+
+
+def _parse_drone_config(raw: Any) -> DroneConfig:
+    if not isinstance(raw, dict):
+        raise web.HTTPBadRequest(text="Drone config must be a JSON object")
+    try:
+        return DroneConfig.from_dict(raw)
+    except (KeyError, TypeError, ValueError) as exc:
+        raise web.HTTPBadRequest(text=f"Invalid drone configuration: {exc}")
+
+
+def _finite_float(val: Any, name: str, lo: float, hi: float, default: Optional[float] = None) -> float:
+    if val is None:
+        if default is not None:
+            return default
+        raise ValueError(f"Missing numeric field '{name}'")
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"Field '{name}' must be a number")
+    if not math.isfinite(num):
+        raise ValueError(f"Field '{name}' must be finite")
+    if num < lo or num > hi:
+        raise ValueError(f"Field '{name}' must be between {lo} and {hi}")
+    return num
+
+
+def _int_range(val: Any, name: str, lo: int, hi: int, default: Optional[int] = None) -> int:
+    if val is None:
+        if default is not None:
+            return default
+        raise ValueError(f"Missing integer field '{name}'")
+    if isinstance(val, bool):
+        raise ValueError(f"Field '{name}' must be an integer")
+    try:
+        num = int(val)
+    except (TypeError, ValueError):
+        raise ValueError(f"Field '{name}' must be an integer")
+    if num < lo or num > hi:
+        raise ValueError(f"Field '{name}' must be between {lo} and {hi}")
+    return num
+
+
+def _validate_settings_patch(body: Dict[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    float_bounds: Dict[str, Tuple[float, float]] = {
+        "duration_s": (5.0, 1800.0),
+        "timestep_s": (0.001, 0.02),
+        "lab_length_x": (6.0, 60.0),
+        "lab_width_y": (6.0, 60.0),
+        "lab_height_z": (2.5, 15.0),
+        "obstacle_density": (0.0, 1.0),
+        "hoop_min_dist_m": (0.8, 15.0),
+        "hoop_max_dist_m": (1.0, 25.0),
+        "hoop_max_horiz_disp_m": (0.5, 20.0),
+        "hoop_max_vert_disp_m": (0.0, 6.0),
+        "hoop_diameter_m": (0.5, 4.0),
+        "hoop_orient_var_deg": (0.0, 90.0),
+        "object_min_size_m": (0.02, 0.4),
+        "object_max_size_m": (0.03, 0.5),
+        "object_min_mass_kg": (0.005, 2.0),
+        "object_max_mass_kg": (0.01, 5.0),
+        "max_drone_weight_kg": (0.2, 25.0),
+    }
+    int_bounds: Dict[str, Tuple[int, int]] = {
+        "max_teams": (1, 256),
+        "max_team_size": (1, 20),
+        "max_drones_per_team": (1, 8),
+        "seed": (0, 2_147_483_647),
+        "num_hoops": (1, 30),
+        "num_objects": (1, 30),
+        "num_drop_zones": (1, 8),
+        "max_frame_size_inch": (3, 24),
+    }
+    bool_fields = {
+        "hoop_vary_heights",
+        "hoop_partial_occlusion",
+        "object_place_floor",
+        "object_place_tables",
+        "object_place_shelves",
+        "object_place_under_tables",
+        "object_grouped",
+        "object_partially_obscured",
+    }
+
+    for k, v in body.items():
+        if k == "track":
+            s = str(v)
+            if s not in _VALID_TRACKS:
+                raise ValueError(f"Invalid track '{s}'")
+            out[k] = s
+        elif k == "ranking_formula":
+            s = str(v)
+            if s not in _VALID_RANKING_FORMULAS:
+                raise ValueError(f"Invalid ranking_formula '{s}'")
+            out[k] = s
+        elif k == "name":
+            s = str(v).strip()
+            if not s or len(s) > 80:
+                raise ValueError("Competition name must be 1-80 characters")
+            out[k] = s
+        elif k in float_bounds:
+            lo, hi = float_bounds[k]
+            out[k] = _finite_float(v, k, lo, hi)
+        elif k in int_bounds:
+            lo, hi = int_bounds[k]
+            out[k] = _int_range(v, k, lo, hi)
+        elif k in bool_fields:
+            out[k] = bool(v)
+        elif k in ("allowed_battery_cells", "blocked_sensor_categories", "permitted_libraries", "object_types"):
+            if not isinstance(v, list):
+                raise ValueError(f"Field '{k}' must be a list")
+            out[k] = v
+        elif k in ("track_a_weights", "track_b_weights"):
+            if not isinstance(v, dict):
+                raise ValueError(f"Field '{k}' must be an object")
+            out[k] = v
+        elif k == "hoop_color_rgb":
+            if not isinstance(v, (list, tuple)) or len(v) != 3:
+                raise ValueError("hoop_color_rgb must be a 3-element RGB list")
+            out[k] = [_finite_float(c, "hoop_color_rgb", 0.0, 1.0) for c in v]
+    return out
+
+
+def _validate_code_with_diagnostics(
+    code: str, permitted_libraries: List[str]
+) -> Tuple[List[str], List[Dict[str, Any]]]:
+    detailed_fn = getattr(autonomy_runner, "validate_participant_code_detailed", None)
+    if callable(detailed_fn):
+        diagnostics = detailed_fn(code, permitted_libraries)
+        violations = [str(d.get("message", "")) for d in diagnostics]
+        return violations, diagnostics
+
+    violations = autonomy_runner.validate_participant_code(code, permitted_libraries)
+    diagnostics: List[Dict[str, Any]] = []
+    for msg in violations:
+        m = _LINE_RE.search(msg)
+        line = int(m.group(1)) if m else 1
+        diagnostics.append({"line": line, "col": 1, "message": msg})
+    return violations, diagnostics
+
+
+def create_app(
+    db_path: str = "data/hackathon.db",
+    enable_camera_render: bool = True,
+    config: Optional[ServerConfig] = None,
+) -> web.Application:
+    cfg = config or ServerConfig(db_path=db_path, enable_camera_render=enable_camera_render)
+    started_at = time.monotonic()
+
+    middlewares = [
+        make_cors_middleware(cfg.cors_origins),
+        make_security_cache_middleware(),
+        make_json_error_middleware(),
+        make_rate_limit_middleware(cfg),
+    ]
+    app = web.Application(client_max_size=4 * 1024 * 1024, middlewares=middlewares)
+
+    db = HackathonDatabase(cfg.db_path)
+    rm = RoomManager(
+        db,
+        enable_camera_render=cfg.enable_camera_render,
+        stream_fps=cfg.stream_fps,
+        max_rooms=cfg.max_rooms,
+        room_idle_ttl_s=cfg.room_idle_ttl_s,
+    )
+    app[APP_CONFIG_KEY] = cfg
+    app[APP_DB_KEY] = db
+    app[APP_RM_KEY] = rm
 
     async def on_startup(_app: web.Application) -> None:
+        await asyncio.to_thread(
+            db.ensure_default_host,
+            cfg.host_username,
+            cfg.host_password,
+            cfg.host_password_explicit,
+        )
         rm.start_background_loop()
 
     async def on_cleanup(_app: web.Application) -> None:
@@ -63,34 +271,119 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
     app.on_cleanup.append(on_cleanup)
 
     # ------------------------------------------------------------------
-    # HEALTH & AUTH
+    # SHARED ROOM ACTION HELPER
+    # ------------------------------------------------------------------
+    async def _execute_room_action(
+        room_id: str,
+        action: str,
+        actor_user: Dict[str, Any],
+        audit_prefix: str = "sim",
+    ) -> Tuple[int, Dict[str, Any]]:
+        if action not in _VALID_SIM_ACTIONS:
+            return 400, {"error": f"Unknown action: {action}"}
+
+        is_final = room_id == "final_arena"
+        if is_final:
+            if rm.final_arena is None:
+                return 400, {"error": "Load one or more teams into the Final Arena first."}
+            room = rm.final_arena
+        else:
+            if not db.team_exists(room_id):
+                return 404, {"error": "Team not found"}
+            try:
+                room = await rm.run_in_gl(rm.get_or_create_team_room, room_id, action == "reset")
+            except RuntimeError as exc:
+                return 503, {"error": str(exc)}
+
+        tid_for_log = None if is_final else room_id
+        if action == "start":
+            if not is_final and room.session.status in ("idle", "completed", "stopped", "error"):
+                room = await rm.run_in_gl(rm.get_or_create_team_room, room_id, True)
+            room.result_recorded = False
+            ok, msg = await rm.run_in_gl(room.session.start, True)
+            room.mark_dirty()
+            room.broadcast_event("status_changed", {"status": room.session.status, "message": msg})
+            db.add_audit_log(actor_user["username"], f"{audit_prefix}_start", msg, tid_for_log)
+            return (200 if ok else 400), {"ok": ok, "message": msg, "status": room.session.status}
+
+        if action == "pause":
+            await rm.run_in_gl(room.session.pause)
+        elif action == "resume":
+            await rm.run_in_gl(room.session.resume)
+        elif action == "stop":
+            await rm.run_in_gl(room.session.stop)
+            rm.record_room_result_if_needed(room, actor_user=actor_user)
+        elif action == "reset":
+            room.result_recorded = False
+            if is_final:
+                # Final arena is not rebuilt via get_or_create_team_room, so reset its session directly
+                await rm.run_in_gl(room.session.reset, rm.settings)
+
+        room.mark_dirty()
+        room.broadcast_event("status_changed", {"status": room.session.status})
+        db.add_audit_log(actor_user["username"], f"{audit_prefix}_{action}", f"Action={action}", tid_for_log)
+        return 200, {"ok": True, "status": room.session.status}
+
+    # ------------------------------------------------------------------
+    # HEALTH, DISCOVERY & AUTH
     # ------------------------------------------------------------------
     async def health(_req: web.Request) -> web.Response:
-        return web.json_response({"status": "ok", "track": rm.settings.track})
+        active_rooms = len(rm.rooms) + (1 if rm.final_arena is not None else 0)
+        return web.json_response({
+            "status": "ok",
+            "version": SERVER_VERSION,
+            "track": rm.settings.track,
+            "camera_render": rm.enable_camera_render,
+            "max_drones_per_team": rm.settings.max_drones_per_team,
+            "permitted_libraries": list(rm.settings.permitted_libraries),
+            "active_rooms": active_rooms,
+            "uptime_s": round(time.monotonic() - started_at, 2),
+        })
+
+    async def server_info(_req: web.Request) -> web.Response:
+        return web.json_response({
+            "version": SERVER_VERSION,
+            "ws_path": "/ws/room/{room_id}",
+            "cors_enabled": bool(cfg.cors_origins),
+            "camera_render": rm.enable_camera_render,
+            "max_code_bytes": cfg.max_code_bytes,
+            "default_stream_fps": rm.stream_fps,
+            "track": rm.settings.track,
+            "permitted_libraries": list(rm.settings.permitted_libraries),
+        })
 
     async def register(req: web.Request) -> web.Response:
-        body = await req.json()
+        body = await _read_json(req)
         username = str(body.get("username", "")).strip()
         password = str(body.get("password", ""))
-        if len(password) < 3:
-            return web.json_response({"error": "Password must be at least 3 characters"}, status=400)
+        if len(password) < 3 or len(password) > 128:
+            return web.json_response({"error": "Password must be between 3 and 128 characters"}, status=400)
         try:
-            # Public registration is strictly participant role; host is provisioned administratively
-            db.create_user(username, password, role="participant")
-            auth_info = db.authenticate(username, password)
+            created = await asyncio.to_thread(db.create_user, username, password, "participant")
+            token = await asyncio.to_thread(db.create_session, created["user_id"])
             db.add_audit_log(username, "register", "New participant registered")
-            return web.json_response(auth_info)
+            return web.json_response({**created, "token": token})
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
     async def login(req: web.Request) -> web.Response:
-        body = await req.json()
-        auth_info = db.authenticate(str(body.get("username", "")), str(body.get("password", "")))
+        body = await _read_json(req)
+        auth_info = await asyncio.to_thread(
+            db.authenticate, str(body.get("username", "")), str(body.get("password", ""))
+        )
         if not auth_info:
             return web.json_response({"error": "Invalid username or password"}, status=401)
         team = db.get_team(auth_info["team_id"]) if auth_info.get("team_id") else None
         auth_info["team"] = team
         return web.json_response(auth_info)
+
+    async def logout(req: web.Request) -> web.Response:
+        token = _get_token(req)
+        user = _require_user(req)
+        db.delete_session(token)
+        await rm.disconnect_token(token, reason="Signed out")
+        db.add_audit_log(user["username"], "logout", "Signed out", user.get("team_id"))
+        return web.json_response({"ok": True})
 
     async def auth_me(req: web.Request) -> web.Response:
         user = _require_user(req)
@@ -102,9 +395,9 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
     # ------------------------------------------------------------------
     async def team_create(req: web.Request) -> web.Response:
         user = _require_user(req)
-        body = await req.json()
+        body = await _read_json(req)
         try:
-            team = db.create_team(str(body.get("name", "")), user["user_id"])
+            team = db.create_team(str(body.get("name", "")), user["user_id"], max_teams=rm.settings.max_teams)
             rm.ensure_team_has_default_drone(team["team_id"])
             db.add_audit_log(user["username"], "team_create", f"Created team {team['name']}", team["team_id"])
             return web.json_response({"team": team})
@@ -113,10 +406,11 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
 
     async def team_join(req: web.Request) -> web.Response:
         user = _require_user(req)
-        body = await req.json()
+        body = await _read_json(req)
         try:
             team = db.join_team(user["user_id"], str(body.get("invite_code", "")), rm.settings.max_team_size)
             db.add_audit_log(user["username"], "team_join", f"Joined team {team['name']}", team["team_id"])
+            rm.broadcast_room_event(team["team_id"], "team_updated", {"team_id": team["team_id"]})
             return web.json_response({"team": team})
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -125,6 +419,9 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
         user = _require_user(req)
         old_tid = user.get("team_id")
         db.leave_team(user["user_id"])
+        if old_tid:
+            await rm.disconnect_user_from_room(user["user_id"], old_tid, reason="Left team")
+            rm.broadcast_room_event(old_tid, "team_updated", {"team_id": old_tid})
         db.add_audit_log(user["username"], "team_leave", "Left team", old_tid)
         return web.json_response({"ok": True})
 
@@ -137,7 +434,7 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
         if tid and tid in rm.rooms:
             room_info = {
                 "status": rm.rooms[tid].session.status,
-                "viewers": [c.username for c in rm.rooms[tid].clients],
+                "viewers": rm.rooms[tid].viewer_names(),
             }
         return web.json_response({"team": team, "drones": drones, "room": room_info})
 
@@ -151,15 +448,14 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
         return web.json_response({"examples": rm.examples})
 
     async def validate_drone_ep(req: web.Request) -> web.Response:
-        body = await req.json()
-        dcfg = DroneConfig.from_dict(body.get("config", body))
+        body = await _read_json(req)
+        dcfg = _parse_drone_config(body.get("config", body))
         rep = validate_drone_config(dcfg, restrictions=rm.settings.to_hardware_restrictions())
         return web.json_response(rep.to_dict())
 
     async def standard_wiring_ep(req: web.Request) -> web.Response:
-        """Returns recommended wiring harness connections for the user to inspect/apply explicitly."""
-        body = await req.json()
-        dcfg = DroneConfig.from_dict(body.get("config", body))
+        body = await _read_json(req)
+        dcfg = _parse_drone_config(body.get("config", body))
         wires = build_standard_wiring(dcfg.sensors, dcfg.gripper_id)
         return web.json_response({
             "wiring": [
@@ -185,50 +481,108 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
     async def team_drones_save(req: web.Request) -> web.Response:
         user = _require_user(req)
         tid = _require_team(user)
-        body = await req.json()
-        dcfg = DroneConfig.from_dict(body["config"])
-        code = str(body.get("code", ""))
+        body = await _read_json(req)
+        if "config" not in body:
+            return web.json_response({"error": "Missing 'config' object"}, status=400)
+        dcfg = _parse_drone_config(body["config"])
+        dcfg.drone_id = _validate_drone_id(dcfg.drone_id)
+
+        raw_code = body.get("code", "")
+        if raw_code is None:
+            raw_code = ""
+        code = str(raw_code)
+        if len(code.encode("utf-8")) > cfg.max_code_bytes:
+            return web.json_response(
+                {"error": f"Autonomy script exceeds maximum size ({cfg.max_code_bytes} bytes)."}, status=400
+            )
+
         existing = db.get_team_drones(tid)
         existing_ids = {d["drone_id"] for d in existing}
         if dcfg.drone_id not in existing_ids and len(existing) >= rm.settings.max_drones_per_team:
             return web.json_response(
                 {"error": f"Max {rm.settings.max_drones_per_team} drones per team allowed."}, status=400
             )
+
         if not code.strip():
-            # Preserve existing code if omitted
             for item in existing:
                 if item["drone_id"] == dcfg.drone_id:
                     code = item["code"]
                     break
         if not code.strip():
-            code = rm.examples.get("01_basic_stabilization.py", "def step(drone):\n    pass\n")
+            # Always default newly created drones to the active track's objective starter script
+            code = rm.default_code_for_track()
 
+        apply_to_all = bool(body.get("apply_to_all", False))
         db.save_team_drone(tid, dcfg.drone_id, dcfg.to_dict(), code)
+        updated_drones = [dcfg.drone_id]
+        if apply_to_all:
+            updated_drones = db.update_all_team_drones_code(tid, code)
+
         rep = validate_drone_config(dcfg, restrictions=rm.settings.to_hardware_restrictions())
-        code_violations = validate_participant_code(code, rm.settings.permitted_libraries)
-        # Rebuild idle room on GL thread so new drone hardware/code takes effect immediately
-        if tid in rm.rooms and rm.rooms[tid].session.status != "running":
-            await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
-        db.add_audit_log(user["username"], "save_drone", f"Saved drone {dcfg.drone_id} (valid={rep.valid})", tid)
-        return web.json_response({"ok": True, "validation": rep.to_dict(), "code_violations": code_violations})
+        code_violations, diagnostics = _validate_code_with_diagnostics(code, rm.settings.permitted_libraries)
+
+        needs_restart = False
+        if tid in rm.rooms:
+            room = rm.rooms[tid]
+            if room.session.status in ("running", "paused"):
+                needs_restart = True
+            else:
+                await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
+            rm.broadcast_room_event(
+                tid,
+                "fleet_updated",
+                {"drone_id": dcfg.drone_id, "updated_drones": updated_drones, "needs_restart": needs_restart},
+            )
+
+        db.add_audit_log(
+            user["username"],
+            "save_drone",
+            f"Saved drone {dcfg.drone_id} (valid={rep.valid}, apply_to_all={apply_to_all})",
+            tid,
+        )
+        return web.json_response({
+            "ok": True,
+            "drone_id": dcfg.drone_id,
+            "updated_drones": updated_drones,
+            "validation": rep.to_dict(),
+            "code_violations": code_violations,
+            "diagnostics": diagnostics,
+            "needs_restart": needs_restart,
+        })
 
     async def team_drones_delete(req: web.Request) -> web.Response:
         user = _require_user(req)
         tid = _require_team(user)
         did = req.match_info["drone_id"]
         existing = db.get_team_drones(tid)
+        if not any(d["drone_id"] == did for d in existing):
+            return web.json_response({"error": f"Drone '{did}' not found."}, status=404)
         if len(existing) <= 1:
             return web.json_response({"error": "Team must keep at least one configured drone."}, status=400)
         db.delete_team_drone(tid, did)
-        if tid in rm.rooms and rm.rooms[tid].session.status != "running":
-            await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
-        return web.json_response({"ok": True})
+        needs_restart = False
+        if tid in rm.rooms:
+            if rm.rooms[tid].session.status in ("running", "paused"):
+                needs_restart = True
+            else:
+                await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
+            rm.broadcast_room_event(tid, "fleet_updated", {"deleted_drone_id": did, "needs_restart": needs_restart})
+        return web.json_response({"ok": True, "needs_restart": needs_restart})
 
     async def code_validate(req: web.Request) -> web.Response:
         _require_user(req)
-        body = await req.json()
-        violations = validate_participant_code(str(body.get("code", "")), rm.settings.permitted_libraries)
-        return web.json_response({"valid": len(violations) == 0, "violations": violations})
+        body = await _read_json(req)
+        code = str(body.get("code", ""))
+        if len(code.encode("utf-8")) > cfg.max_code_bytes:
+            return web.json_response(
+                {"error": f"Autonomy script exceeds maximum size ({cfg.max_code_bytes} bytes)."}, status=400
+            )
+        violations, diagnostics = _validate_code_with_diagnostics(code, rm.settings.permitted_libraries)
+        return web.json_response({
+            "valid": len(violations) == 0,
+            "violations": violations,
+            "diagnostics": diagnostics,
+        })
 
     # ------------------------------------------------------------------
     # TEAM ROOM SIMULATION CONTROLS (ISOLATED PER TEAM)
@@ -237,132 +591,273 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
         user = _require_user(req)
         tid = _require_team(user)
         action = req.match_info["action"]
-        room = await rm.run_in_gl(rm.get_or_create_team_room, tid, action == "reset")
-
-        if action == "start":
-            # Always rebuild from latest saved team drones & scripts when idle/completed/stopped/error
-            if room.session.status in ("idle", "completed", "stopped", "error"):
-                room = await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
-            room.result_recorded = False
-            ok, msg = await rm.run_in_gl(room.session.start, True)
-            db.add_audit_log(user["username"], "sim_start", msg, tid)
-            return web.json_response({"ok": ok, "message": msg, "status": room.session.status}, status=200 if ok else 400)
-        elif action == "pause":
-            room.session.pause()
-        elif action == "resume":
-            room.session.resume()
-        elif action == "stop":
-            room.session.stop()
-            rm.record_room_result_if_needed(room, actor_user=user)
-        elif action == "reset":
-            room.result_recorded = False
-            await rm.run_in_gl(room.session.reset, rm.settings)
-        else:
-            return web.json_response({"error": f"Unknown action: {action}"}, status=400)
-        return web.json_response({"ok": True, "status": room.session.status})
+        status_code, payload = await _execute_room_action(tid, action, user, audit_prefix="sim")
+        return web.json_response(payload, status=status_code)
 
     async def sim_camera(req: web.Request) -> web.Response:
         user = _require_user(req)
-        body = await req.json()
+        body = await _read_json(req)
         room_id = body.get("room_id") or user.get("team_id")
-        if room_id != user.get("team_id") and user["role"] != "host":
+        if not room_id or (room_id != user.get("team_id") and user["role"] != "host"):
             return web.json_response({"error": "Access denied to another team's simulation"}, status=403)
-        room = rm.get_room_by_id(room_id)
+        room = rm.get_room_by_id(str(room_id))
         if not room:
             return web.json_response({"error": "Room not found"}, status=404)
-        room.session.set_orbit_camera(
-            azimuth=float(body.get("azimuth", room.session.orbit_azimuth)),
-            elevation=float(body.get("elevation", room.session.orbit_elevation)),
-            distance=float(body.get("distance", room.session.orbit_distance)),
-            focus_drone_id=body.get("focus_drone_id"),
-        )
+        try:
+            az = _finite_float(body.get("azimuth"), "azimuth", -3600.0, 3600.0, default=room.session.orbit_azimuth)
+            el = _finite_float(body.get("elevation"), "elevation", -89.0, -1.0, default=room.session.orbit_elevation)
+            dist = _finite_float(body.get("distance"), "distance", 0.5, 30.0, default=room.session.orbit_distance)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        focus = body.get("focus_drone_id")
+        await rm.run_in_gl(room.session.set_orbit_camera, az, el, dist, focus)
+        room.mark_dirty()
         return web.json_response({"ok": True})
 
     async def sim_replay_seek(req: web.Request) -> web.Response:
         user = _require_user(req)
-        body = await req.json()
+        body = await _read_json(req)
         room_id = body.get("room_id") or user.get("team_id")
-        if room_id != user.get("team_id") and user["role"] != "host":
+        if not room_id or (room_id != user.get("team_id") and user["role"] != "host"):
             return web.json_response({"error": "Access denied"}, status=403)
-        room = rm.get_room_by_id(room_id)
+        room = rm.get_room_by_id(str(room_id))
         if not room:
             return web.json_response({"error": "Room not found"}, status=404)
-        ok = room.session.seek_replay(int(body.get("frame_index", 0)))
+        try:
+            idx = _int_range(body.get("frame_index", 0), "frame_index", 0, 100_000)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        ok = await rm.run_in_gl(room.session.seek_replay, idx)
+        room.mark_dirty()
         return web.json_response({"ok": ok, "replay_index": room.session.replay_index})
 
     async def sim_state(req: web.Request) -> web.Response:
         user = _require_user(req)
         tid = _require_team(user)
-        room = await rm.run_in_gl(rm.get_or_create_team_room, tid, False)
-        return web.json_response({
-            "telemetry": room.session.get_telemetry(include_privileged_host_info=False),
-            "viewers": [c.username for c in room.clients],
-        })
+        try:
+            room = await rm.run_in_gl(rm.get_or_create_team_room, tid, False)
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=503)
+        tel = await rm.run_in_gl(room.session.get_telemetry, False)
+        return web.json_response({"telemetry": tel, "viewers": room.viewer_names()})
 
     # ------------------------------------------------------------------
     # WEBSOCKET LIVE MULTIPLAYER STREAM (SINGLE AUTHORITATIVE SESSION)
     # ------------------------------------------------------------------
+    def _authorize_room_access(user: Dict[str, Any], room_id: str) -> Optional[Tuple[int, str, str]]:
+        if room_id != "final_arena" and user["role"] != "host" and user.get("team_id") != room_id:
+            return 403, "forbidden", "Cannot access another team's private simulation room"
+        if room_id == "final_arena" and rm.final_arena is None:
+            return 404, "not_found", "Main Competition Final Arena is not active yet"
+        if room_id != "final_arena" and not db.team_exists(room_id):
+            return 404, "not_found", "Team simulation room not found"
+        return None
+
     async def ws_room(req: web.Request) -> web.WebSocketResponse:
         room_id = req.match_info["room_id"]
-        user = db.get_user_by_token(_get_token(req))
-        if not user:
-            raise web.HTTPUnauthorized(text="Invalid token")
+        token = _get_token(req)
+        initial_view = req.query.get("view", "third_person")
+        if initial_view not in VALID_VIEW_MODES:
+            initial_view = "third_person"
 
-        # Strict isolation check: participants may ONLY subscribe to their own team room or final_arena spectator
-        if room_id != "final_arena" and user["role"] != "host" and user.get("team_id") != room_id:
-            raise web.HTTPForbidden(text="Cannot access another team's private simulation room")
+        used_first_frame_auth = False
+        user: Optional[Dict[str, Any]] = None
+
+        if token:
+            user = db.get_user_by_token(token)
+            if not user:
+                raise web.HTTPUnauthorized(text="Invalid token")
+            err = _authorize_room_access(user, room_id)
+            if err is not None:
+                status_code, _code, msg = err
+                if status_code == 403:
+                    raise web.HTTPForbidden(text=msg)
+                raise web.HTTPNotFound(text=msg)
+
+        ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=64 * 1024)
+        await ws.prepare(req)
+
+        if user is None:
+            used_first_frame_auth = True
+            try:
+                first_msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "error", "code": "auth_timeout", "message": "Authentication timed out"})
+                await ws.close(code=4401, message=b"Auth timeout")
+                return ws
+
+            if first_msg.type != WSMsgType.TEXT:
+                await ws.send_json({"type": "error", "code": "unauthorized", "message": "First message must be auth JSON"})
+                await ws.close(code=4401, message=b"Unauthorized")
+                return ws
+
+            try:
+                auth_data = json.loads(first_msg.data)
+            except Exception:
+                await ws.send_json({"type": "error", "code": "bad_request", "message": "Malformed auth JSON"})
+                await ws.close(code=4400, message=b"Malformed JSON")
+                return ws
+
+            if not isinstance(auth_data, dict) or auth_data.get("type") != "auth":
+                await ws.send_json({"type": "error", "code": "unauthorized", "message": "Expected auth message"})
+                await ws.close(code=4401, message=b"Unauthorized")
+                return ws
+
+            token = str(auth_data.get("token", "")).strip()
+            req_view = str(auth_data.get("view_mode", initial_view))
+            if req_view in VALID_VIEW_MODES:
+                initial_view = req_view
+
+            user = db.get_user_by_token(token)
+            if not user:
+                await ws.send_json({"type": "error", "code": "unauthorized", "message": "Invalid or expired token"})
+                await ws.close(code=4401, message=b"Unauthorized")
+                return ws
+
+            err = _authorize_room_access(user, room_id)
+            if err is not None:
+                status_code, err_code, err_msg = err
+                await ws.send_json({"type": "error", "code": err_code, "message": err_msg})
+                await ws.close(code=4000 + status_code, message=err_msg.encode("utf-8"))
+                return ws
 
         if room_id == "final_arena":
             if rm.final_arena is None:
-                raise web.HTTPNotFound(text="Main Competition Final Arena is not active yet")
+                await ws.send_json({"type": "error", "code": "not_found", "message": "Final Arena is not active"})
+                await ws.close(code=4404, message=b"Final Arena inactive")
+                return ws
             room = rm.final_arena
         else:
-            room = await rm.run_in_gl(rm.get_or_create_team_room, room_id, False)
-
-        ws = web.WebSocketResponse(heartbeat=20.0)
-        await ws.prepare(req)
+            try:
+                room = await rm.run_in_gl(rm.get_or_create_team_room, room_id, False)
+            except RuntimeError as exc:
+                await ws.send_json({"type": "error", "code": "capacity", "message": str(exc)})
+                await ws.close(code=4503, message=b"Room capacity reached")
+                return ws
 
         client = ConnectedClient(
             ws=ws,
+            token=token,
             user_id=user["user_id"],
             username=user["username"],
             role=user["role"],
-            view_mode=req.query.get("view", "third_person"),
+            view_mode=initial_view,
+            focus_drone_id=room.session.focus_drone_id,
+            stream_fps=rm.stream_fps,
         )
+
+        # Send auth_ok (for first-frame auth) and immediate initial frame before subscribing to tick broadcasts
+        init_payload = await rm.build_initial_frame(room, client)
+        if used_first_frame_auth:
+            await ws.send_json({
+                "type": "auth_ok",
+                "room_id": room.room_id,
+                "user": {
+                    "user_id": user["user_id"],
+                    "username": user["username"],
+                    "role": user["role"],
+                },
+            })
+        await ws.send_json(init_payload)
+
+        if not room.clients and room.session.status != "running":
+            room.dirty = False
         room.clients.add(client)
 
-        # Send immediate initial frame so UI shows live 3D lab immediately even when idle
-        init_frame = None
-        if rm.enable_camera_render and client.view_mode != "lidar":
-            init_frame = await rm.run_in_gl(room.session.render_view_jpeg_b64, client.view_mode, 640, 380)
-        await ws.send_json({
-            "type": "sim_frame",
-            "room_id": room.room_id,
-            "is_final_arena": room.is_final_arena,
-            "view_mode": client.view_mode,
-            "frame_b64": init_frame,
-            "telemetry": room.session.get_telemetry(include_privileged_host_info=(user["role"] == "host")),
-            "viewers": [c.username for c in room.clients],
-        })
+        # Notify existing peers that viewers changed
+        for peer in list(room.clients):
+            if peer is not client:
+                peer.enqueue_control({
+                    "type": "room_event",
+                    "room_id": room.room_id,
+                    "event": "viewers_changed",
+                    "data": {"viewers": room.viewer_names()},
+                })
+
+        client.start_sender(on_dead=lambda dead_c: room.clients.discard(dead_c))
 
         try:
             async for msg in ws:
                 if msg.type == WSMsgType.TEXT:
-                    data = msg.json()
+                    try:
+                        data = json.loads(msg.data)
+                    except Exception:
+                        client.enqueue_control({"type": "error", "code": "bad_json", "message": "Invalid JSON message"})
+                        continue
+                    if not isinstance(data, dict):
+                        client.enqueue_control({"type": "error", "code": "bad_message", "message": "Message must be a JSON object"})
+                        continue
+
                     mtype = data.get("type")
-                    if mtype == "set_view":
+                    if mtype == "ping":
+                        client.enqueue_control({
+                            "type": "pong",
+                            "ts": data.get("ts"),
+                            "server_time": round(time.time(), 3),
+                        })
+                    elif mtype == "set_view":
                         vm = str(data.get("view_mode", "third_person"))
-                        if vm in ("third_person", "drone_fpv", "top_down", "lidar"):
+                        if vm in VALID_VIEW_MODES:
                             client.view_mode = vm
+                            client.dirty = True
+                        else:
+                            client.enqueue_control({"type": "error", "code": "invalid_view", "message": f"Unsupported view_mode: {vm}"})
+                    elif mtype == "focus_drone":
+                        did = data.get("drone_id") or data.get("focus_drone_id")
+                        if did and room.session.world and str(did) in room.session.world.drones:
+                            client.focus_drone_id = str(did)
+                            client.dirty = True
+                        else:
+                            client.enqueue_control({"type": "error", "code": "invalid_drone", "message": "Unknown drone_id"})
                     elif mtype == "orbit":
-                        room.session.set_orbit_camera(
-                            azimuth=float(data.get("azimuth", room.session.orbit_azimuth)),
-                            elevation=float(data.get("elevation", room.session.orbit_elevation)),
-                            distance=float(data.get("distance", room.session.orbit_distance)),
-                            focus_drone_id=data.get("focus_drone_id"),
-                        )
+                        try:
+                            if "azimuth" in data and data["azimuth"] is not None:
+                                client.orbit_azimuth = _finite_float(data["azimuth"], "azimuth", -3600.0, 3600.0) % 360.0
+                            if "elevation" in data and data["elevation"] is not None:
+                                client.orbit_elevation = max(-85.0, min(-4.0, _finite_float(data["elevation"], "elevation", -89.0, -1.0)))
+                            if "distance" in data and data["distance"] is not None:
+                                client.orbit_distance = max(1.0, min(18.0, _finite_float(data["distance"], "distance", 0.5, 30.0)))
+                            if data.get("focus_drone_id") and room.session.world and str(data["focus_drone_id"]) in room.session.world.drones:
+                                client.focus_drone_id = str(data["focus_drone_id"])
+                            client.dirty = True
+                        except ValueError as exc:
+                            client.enqueue_control({"type": "error", "code": "invalid_orbit", "message": str(exc)})
+                    elif mtype == "set_stream":
+                        try:
+                            if "fps" in data and data["fps"] is not None:
+                                client.stream_fps = min(rm.stream_fps, _finite_float(data["fps"], "fps", 1.0, 30.0))
+                            if "quality" in data and data["quality"] is not None:
+                                client.jpeg_quality = _int_range(data["quality"], "quality", 35, 92)
+                        except ValueError as exc:
+                            client.enqueue_control({"type": "error", "code": "invalid_stream", "message": str(exc)})
+                    elif mtype == "sim_control":
+                        action = str(data.get("action", ""))
+                        if room.is_final_arena and user["role"] != "host":
+                            client.enqueue_control({"type": "error", "code": "forbidden", "message": "Host privileges required to control Final Arena"})
+                        else:
+                            prefix = "final_arena" if room.is_final_arena else ("host" if user["role"] == "host" and user.get("team_id") != room.room_id else "sim")
+                            code_num, res = await _execute_room_action(room.room_id, action, user, audit_prefix=prefix)
+                            if code_num >= 400:
+                                client.enqueue_control({"type": "error", "code": "sim_control_failed", "message": res.get("error") or res.get("message") or "Action failed"})
+                    elif mtype == "seek_replay":
+                        if room.is_final_arena and user["role"] != "host":
+                            client.enqueue_control({"type": "error", "code": "forbidden", "message": "Host privileges required"})
+                        else:
+                            try:
+                                idx = _int_range(data.get("frame_index", 0), "frame_index", 0, 100_000)
+                                await rm.run_in_gl(room.session.seek_replay, idx)
+                                room.mark_dirty()
+                            except ValueError as exc:
+                                client.enqueue_control({"type": "error", "code": "invalid_replay", "message": str(exc)})
+                    else:
+                        client.enqueue_control({"type": "error", "code": "unknown_type", "message": f"Unknown WS message type: {mtype}"})
+                elif msg.type == WSMsgType.ERROR:
+                    logger.warning("WebSocket error for %s in room %s: %s", user["username"], room_id, ws.exception())
+                    break
         finally:
             room.clients.discard(client)
+            await client.close()
+            room.broadcast_event("viewers_changed", {"viewers": room.viewer_names()})
         return ws
 
     # ------------------------------------------------------------------
@@ -377,20 +872,28 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
             tid = t["team_id"]
             drones = db.get_team_drones(tid)
             room = rm.rooms.get(tid)
-            tel = room.session.get_telemetry(include_privileged_host_info=True) if room else None
+            tel = await rm.run_in_gl(room.session.get_telemetry, True) if room else None
             rooms_summary.append({
                 "team": t,
                 "drone_count": len(drones),
-                "drones": [{"drone_id": d["drone_id"], "name": d["config"].get("name"), "frame_id": d["config"].get("frame_id"), "gripper_id": d["config"].get("gripper_id")} for d in drones],
+                "drones": [
+                    {
+                        "drone_id": d["drone_id"],
+                        "name": d["config"].get("name"),
+                        "frame_id": d["config"].get("frame_id"),
+                        "gripper_id": d["config"].get("gripper_id"),
+                    }
+                    for d in drones
+                ],
                 "sim_status": room.session.status if room else "inactive",
                 "sim_time": tel["sim_time"] if tel else 0.0,
                 "score": tel["score"] if tel else None,
-                "viewers": [c.username for c in room.clients] if room else [],
+                "viewers": room.viewer_names() if room else [],
                 "crashes": tel["score"].get("crashes", 0) if tel and tel.get("score") else 0,
             })
         final_info = None
-        if rm.final_arena:
-            ftel = rm.final_arena.session.get_telemetry(include_privileged_host_info=True)
+        if rm.final_arena is not None:
+            ftel = await rm.run_in_gl(rm.final_arena.session.get_telemetry, True)
             final_info = {
                 "status": rm.final_arena.session.status,
                 "participating_teams": rm.final_arena.participating_teams,
@@ -414,37 +917,23 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
 
     async def host_settings_update(req: web.Request) -> web.Response:
         host = _require_host(req)
-        body = await req.json()
-        updated = await rm.run_in_gl(rm.update_settings, body, host["username"])
-        return web.json_response({"ok": True, "settings": updated.to_dict()})
+        body = await _read_json(req)
+        try:
+            clean_patch = _validate_settings_patch(body)
+        except ValueError as exc:
+            return web.json_response({"error": str(exc)}, status=400)
+        updated = await rm.run_in_gl(rm.update_settings, clean_patch, host["username"])
+        updated_dict = updated.to_dict()
+        rm.broadcast_all_event("settings_updated", {"settings": updated_dict})
+        return web.json_response({"ok": True, "settings": updated_dict})
 
     async def host_room_control(req: web.Request) -> web.Response:
         host = _require_host(req)
         tid = req.match_info["team_id"]
-        body = await req.json()
+        body = await _read_json(req)
         action = str(body.get("action", ""))
-        room = await rm.run_in_gl(rm.get_or_create_team_room, tid, action == "reset")
-        if action == "start":
-            if room.session.status in ("idle", "completed", "stopped", "error"):
-                room = await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
-            room.result_recorded = False
-            ok, msg = await rm.run_in_gl(room.session.start, True)
-            db.add_audit_log(host["username"], "host_start_room", msg, tid)
-            return web.json_response({"ok": ok, "message": msg, "status": room.session.status}, status=200 if ok else 400)
-        elif action == "pause":
-            room.session.pause()
-        elif action == "resume":
-            room.session.resume()
-        elif action == "stop":
-            room.session.stop()
-            rm.record_room_result_if_needed(room, actor_user=host)
-        elif action == "reset":
-            room.result_recorded = False
-            await rm.run_in_gl(room.session.reset, rm.settings)
-        else:
-            return web.json_response({"error": f"Unknown action: {action}"}, status=400)
-        db.add_audit_log(host["username"], f"host_{action}_room", f"Action={action}", tid)
-        return web.json_response({"ok": True, "status": room.session.status})
+        status_code, payload = await _execute_room_action(tid, action, host, audit_prefix="host_room")
+        return web.json_response(payload, status=status_code)
 
     async def host_room_inspect(req: web.Request) -> web.Response:
         _require_host(req)
@@ -453,55 +942,48 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
         if not team:
             return web.json_response({"error": "Team not found"}, status=404)
         drones = db.get_team_drones(tid)
-        room = await rm.run_in_gl(rm.get_or_create_team_room, tid, False)
-        frame_b64 = await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 480, 280) if rm.enable_camera_render else None
+        try:
+            room = await rm.run_in_gl(rm.get_or_create_team_room, tid, False)
+        except RuntimeError as exc:
+            return web.json_response({"error": str(exc)}, status=503)
+        frame_b64 = (
+            await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 480, 280)
+            if rm.enable_camera_render
+            else None
+        )
+        tel = await rm.run_in_gl(room.session.get_telemetry, True)
         return web.json_response({
             "team": team,
             "drones": drones,
-            "telemetry": room.session.get_telemetry(include_privileged_host_info=True),
+            "telemetry": tel,
             "preview_b64": frame_b64,
         })
 
     async def host_final_load(req: web.Request) -> web.Response:
         host = _require_host(req)
-        body = await req.json()
-        team_ids = list(body.get("team_ids", []))
+        body = await _read_json(req)
+        raw_ids = body.get("team_ids")
+        if not isinstance(raw_ids, list):
+            return web.json_response({"error": "team_ids must be a list"}, status=400)
         try:
-            arena = await rm.run_in_gl(rm.load_final_arena, team_ids)
-            db.add_audit_log(host["username"], "final_arena_load", f"Loaded teams: {team_ids}")
+            arena = await rm.run_in_gl(rm.load_final_arena, raw_ids)
+            db.add_audit_log(host["username"], "final_arena_load", f"Loaded teams: {arena.participating_teams}")
+            tel = await rm.run_in_gl(arena.session.get_telemetry, True)
+            arena.broadcast_event("status_changed", {"status": arena.session.status, "participating_teams": arena.participating_teams})
             return web.json_response({
                 "ok": True,
                 "participating_teams": arena.participating_teams,
-                "telemetry": arena.session.get_telemetry(include_privileged_host_info=True),
+                "telemetry": tel,
             })
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
 
     async def host_final_control(req: web.Request) -> web.Response:
         host = _require_host(req)
-        if rm.final_arena is None:
-            return web.json_response({"error": "Load one or more teams into the Final Arena first."}, status=400)
-        body = await req.json()
+        body = await _read_json(req)
         action = str(body.get("action", ""))
-        arena = rm.final_arena
-        if action == "start":
-            arena.result_recorded = False
-            ok, msg = await rm.run_in_gl(arena.session.start, True)
-            db.add_audit_log(host["username"], "final_arena_start", msg)
-            return web.json_response({"ok": ok, "message": msg, "status": arena.session.status}, status=200 if ok else 400)
-        elif action == "pause":
-            arena.session.pause()
-        elif action == "resume":
-            arena.session.resume()
-        elif action == "stop":
-            arena.session.stop()
-            rm.record_room_result_if_needed(arena, actor_user=host)
-        elif action == "reset":
-            arena.result_recorded = False
-            await rm.run_in_gl(arena.session.reset, rm.settings)
-        else:
-            return web.json_response({"error": f"Unknown action: {action}"}, status=400)
-        return web.json_response({"ok": True, "status": arena.session.status})
+        status_code, payload = await _execute_room_action("final_arena", action, host, audit_prefix="final_arena")
+        return web.json_response(payload, status=status_code)
 
     async def host_reset_leaderboard(req: web.Request) -> web.Response:
         host = _require_host(req)
@@ -515,6 +997,8 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
     async def leaderboard_ep(req: web.Request) -> web.Response:
         track = req.query.get("track") or None
         mode = req.query.get("mode", "team")
+        if mode not in ("team", "individual", "overall"):
+            mode = "team"
         final_only = req.query.get("final_only", "false").lower() == "true"
         rows = db.get_leaderboard(track=track, mode=mode, final_only=final_only)
         return web.json_response({
@@ -533,10 +1017,18 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
             return web.FileResponse(index_path)
         return web.Response(text="Frontend not built yet", status=404)
 
+    async def favicon(_req: web.Request) -> web.StreamResponse:
+        ico_path = os.path.join(FRONTEND_DIR, "favicon.ico")
+        if os.path.exists(ico_path):
+            return web.FileResponse(ico_path)
+        return web.Response(status=204)
+
     # Routes
     app.router.add_get("/api/health", health)
+    app.router.add_get("/api/server/info", server_info)
     app.router.add_post("/api/auth/register", register)
     app.router.add_post("/api/auth/login", login)
+    app.router.add_post("/api/auth/logout", logout)
     app.router.add_get("/api/auth/me", auth_me)
 
     app.router.add_post("/api/teams/create", team_create)
@@ -553,10 +1045,10 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
     app.router.add_delete("/api/team/drones/{drone_id}", team_drones_delete)
     app.router.add_post("/api/code/validate", code_validate)
 
-    app.router.add_post("/api/sim/{action}", sim_control)
     app.router.add_post("/api/sim/camera/orbit", sim_camera)
     app.router.add_post("/api/sim/replay/seek", sim_replay_seek)
     app.router.add_get("/api/sim/state", sim_state)
+    app.router.add_post("/api/sim/{action}", sim_control)
     app.router.add_get("/ws/room/{room_id}", ws_room)
 
     app.router.add_get("/api/host/overview", host_overview)
@@ -571,7 +1063,8 @@ def create_app(db_path: str = "data/hackathon.db", enable_camera_render: bool = 
     app.router.add_get("/api/leaderboard", leaderboard_ep)
 
     app.router.add_get("/", index_page)
+    app.router.add_get("/favicon.ico", favicon)
     if os.path.isdir(FRONTEND_DIR):
-        app.router.add_static("/static", FRONTEND_DIR, show_index=False)
+        app.router.add_static("/static", FRONTEND_DIR, show_index=False, follow_symlinks=False)
 
     return app

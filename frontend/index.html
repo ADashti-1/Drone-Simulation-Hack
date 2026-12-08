@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AERO-LAB // MuJoCo Physical AI Drone Hackathon</title>
+  <link rel="stylesheet" href="/static/css/styles.css" />
+</head>
+<body>
+  <!-- Auth Overlay Modal -->
+  <div id="auth-overlay" class="modal-overlay hidden">
+    <div class="auth-card glass-panel">
+      <div class="brand-lockup">
+        <span class="brand-mark">◈</span>
+        <div>
+          <div class="brand-title">AERO-LAB SIM</div>
+          <div class="brand-sub">MUJOCO PHYSICAL AI DRONE HACKATHON</div>
+        </div>
+      </div>
+      <div class="auth-tabs">
+        <button id="tab-login" class="tab-btn active" onclick="App.setAuthMode('login')">Sign In</button>
+        <button id="tab-register" class="tab-btn" onclick="App.setAuthMode('register')">Register Participant</button>
+      </div>
+      <form id="auth-form" onsubmit="App.submitAuth(event)">
+        <label class="field-label">Username</label>
+        <input id="auth-username" type="text" class="input" placeholder="e.g. alex_robotics or host" required />
+        <label class="field-label">Password</label>
+        <input id="auth-password" type="password" class="input" placeholder="Enter password" required />
+        <div id="auth-error" class="error-banner hidden"></div>
+        <button id="auth-submit-btn" type="submit" class="btn btn-primary btn-block">Sign In</button>
+      </form>
+      <div class="auth-hint">
+        <div><strong>Host Admin:</strong> <code>host</code> / <code>host123</code></div>
+        <div>Participants can register a new account and create or join a team.</div>
+      </div>
+    </div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Left Technical Sidebar -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <div class="brand-mark">◈</div>
+        <div>
+          <div class="brand-title">AERO-LAB</div>
+          <div class="brand-sub">MUJOCO v4 PHYSICS</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" id="main-nav">
+        <button class="nav-item active" data-view="dashboard"><span class="nav-icon">◫</span>Dashboard</button>
+        <button class="nav-item" data-view="competition"><span class="nav-icon">◎</span>Competition</button>
+        <button class="nav-item" data-view="builder"><span class="nav-icon">❖</span>Drone Builder</button>
+        <button class="nav-item" data-view="catalog"><span class="nav-icon">▤</span>Component Library</button>
+        <button class="nav-item" data-view="sensors"><span class="nav-icon">◉</span>Sensor Configuration</button>
+        <button class="nav-item" data-view="ide"><span class="nav-icon">⌨</span>Python IDE</button>
+        <button class="nav-item" data-view="sim"><span class="nav-icon">▶</span>Simulation Lab</button>
+        <button class="nav-item" data-view="team"><span class="nav-icon">◬</span>Team Room</button>
+        <button class="nav-item" data-view="leaderboard"><span class="nav-icon">▲</span>Leaderboard</button>
+        <button class="nav-item" data-view="help"><span class="nav-icon">?</span>Help &amp; Docs</button>
+        <div id="host-nav-divider" class="nav-divider hidden"></div>
+        <button id="host-nav-btn" class="nav-item nav-host hidden" data-view="host"><span class="nav-icon">★</span>Host Control Panel</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <div class="user-badge" id="sidebar-user">
+          <div class="user-name" id="ui-username">Not signed in</div>
+          <div class="user-meta" id="ui-user-meta">—</div>
+        </div>
+        <button class="btn btn-ghost btn-sm" onclick="App.logout()">Sign Out</button>
+      </div>
+    </aside>
+
+    <!-- Main Workspace -->
+    <div class="main-area">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="page-title" class="page-title">Dashboard</h1>
+          <span id="topbar-track-pill" class="pill pill-cyan">TRACK A: HOOP NAVIGATION</span>
+        </div>
+        <div class="topbar-right">
+          <span id="topbar-team-pill" class="pill pill-muted">No Team</span>
+          <span id="topbar-sim-pill" class="pill pill-muted">SIM: IDLE</span>
+          <button class="btn btn-sm btn-outline" onclick="App.navigate('sim')">Open Simulation Lab</button>
+        </div>
+      </header>
+
+      <main id="view-container" class="view-container"></main>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="toast-container"></div>
+
+  <script src="/static/js/drone3d.js"></script>
+  <script src="/static/js/lidar_view.js"></script>
+  <script src="/static/js/views_core.js"></script>
+  <script src="/static/js/views_builder.js"></script>
+  <script src="/static/js/views_sim.js"></script>
+  <script src="/static/js/views_host.js"></script>
+  <script src="/static/js/app.js"></script>
+</body>
+</html>

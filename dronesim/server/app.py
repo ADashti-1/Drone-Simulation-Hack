@@ -324,6 +324,8 @@ def create_app(
 
         room.mark_dirty()
         room.broadcast_event("status_changed", {"status": room.session.status})
+        if action == "reset":
+            await rm.broadcast_room_now(room.room_id)
         db.add_audit_log(actor_user["username"], f"{audit_prefix}_{action}", f"Action={action}", tid_for_log)
         return 200, {"ok": True, "status": room.session.status}
 
@@ -506,7 +508,8 @@ def create_app(
 
         existing = db.get_team_drones(tid)
         existing_ids = {d["drone_id"] for d in existing}
-        if dcfg.drone_id not in existing_ids and len(existing) >= rm.settings.max_drones_per_team:
+        is_new = dcfg.drone_id not in existing_ids
+        if is_new and len(existing) >= rm.settings.max_drones_per_team:
             return web.json_response(
                 {"error": f"Max {rm.settings.max_drones_per_team} drones per team allowed."}, status=400
             )
@@ -526,20 +529,34 @@ def create_app(
         if apply_to_all:
             updated_drones = db.update_all_team_drones_code(tid, code)
 
+        fleet_count = len(db.get_team_drones(tid))
+        max_drones = rm.settings.max_drones_per_team
+
         rep = validate_drone_config(dcfg, restrictions=rm.settings.to_hardware_restrictions())
         code_violations, diagnostics = _validate_code_with_diagnostics(code, rm.settings.permitted_libraries)
 
         needs_restart = False
+        rebuilt = False
         if tid in rm.rooms:
             room = rm.rooms[tid]
             if room.session.status in ("running", "paused"):
                 needs_restart = True
             else:
                 await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
+                rebuilt = True
+                await rm.broadcast_room_now(tid)
             rm.broadcast_room_event(
                 tid,
                 "fleet_updated",
-                {"drone_id": dcfg.drone_id, "updated_drones": updated_drones, "needs_restart": needs_restart},
+                {
+                    "drone_id": dcfg.drone_id,
+                    "updated_drones": updated_drones,
+                    "is_new": is_new,
+                    "rebuilt": rebuilt,
+                    "needs_restart": needs_restart,
+                    "fleet_count": fleet_count,
+                    "max_drones": max_drones,
+                },
             )
 
         db.add_audit_log(
@@ -556,6 +573,10 @@ def create_app(
             "code_violations": code_violations,
             "diagnostics": diagnostics,
             "needs_restart": needs_restart,
+            "rebuilt": rebuilt,
+            "is_new": is_new,
+            "fleet_count": fleet_count,
+            "max_drones": max_drones,
         })
 
     async def team_drones_delete(req: web.Request) -> web.Response:
@@ -568,14 +589,37 @@ def create_app(
         if len(existing) <= 1:
             return web.json_response({"error": "Team must keep at least one configured drone."}, status=400)
         db.delete_team_drone(tid, did)
+        fleet_count = len(db.get_team_drones(tid))
+        max_drones = rm.settings.max_drones_per_team
         needs_restart = False
+        rebuilt = False
         if tid in rm.rooms:
             if rm.rooms[tid].session.status in ("running", "paused"):
                 needs_restart = True
             else:
                 await rm.run_in_gl(rm.get_or_create_team_room, tid, True)
-            rm.broadcast_room_event(tid, "fleet_updated", {"deleted_drone_id": did, "needs_restart": needs_restart})
-        return web.json_response({"ok": True, "needs_restart": needs_restart})
+                rebuilt = True
+                await rm.broadcast_room_now(tid)
+            rm.broadcast_room_event(
+                tid,
+                "fleet_updated",
+                {
+                    "deleted_drone_id": did,
+                    "rebuilt": rebuilt,
+                    "needs_restart": needs_restart,
+                    "fleet_count": fleet_count,
+                    "max_drones": max_drones,
+                },
+            )
+        db.add_audit_log(user["username"], "delete_drone", f"Deleted drone {did}", tid)
+        return web.json_response({
+            "ok": True,
+            "deleted_drone_id": did,
+            "needs_restart": needs_restart,
+            "rebuilt": rebuilt,
+            "fleet_count": fleet_count,
+            "max_drones": max_drones,
+        })
 
     async def code_validate(req: web.Request) -> web.Response:
         _require_user(req)
@@ -764,6 +808,10 @@ def create_app(
                 await ws.close(code=4503, message=b"Room capacity reached")
                 return ws
 
+        def _live_room() -> ManagedRoom:
+            return rm.get_room_by_id(room_id) or room
+
+        active = _live_room()
         client = ConnectedClient(
             ws=ws,
             token=token,
@@ -771,7 +819,7 @@ def create_app(
             username=user["username"],
             role=user["role"],
             view_mode=initial_view,
-            focus_drone_id=room.session.focus_drone_id,
+            focus_drone_id=active.session.focus_drone_id,
             stream_fps=rm.stream_fps,
             jpeg_quality=req_quality,
             render_width=req_width,
@@ -779,11 +827,11 @@ def create_app(
         )
 
         # Send auth_ok (for first-frame auth) and immediate initial frame before subscribing to tick broadcasts
-        init_payload = await rm.build_initial_frame(room, client)
+        init_payload = await rm.build_initial_frame(active, client)
         if used_first_frame_auth:
             await ws.send_json({
                 "type": "auth_ok",
-                "room_id": room.room_id,
+                "room_id": active.room_id,
                 "user": {
                     "user_id": user["user_id"],
                     "username": user["username"],
@@ -792,21 +840,31 @@ def create_app(
             })
         await ws.send_json(init_payload)
 
-        if not room.clients and room.session.status != "running":
-            room.dirty = False
-        room.clients.add(client)
+        cur_room = _live_room()
+        if cur_room is not active:
+            if cur_room.session.world and client.focus_drone_id not in cur_room.session.world.drones:
+                client.focus_drone_id = cur_room.session.focus_drone_id
+            client.dirty = True
+            cur_room.mark_dirty()
+        elif not cur_room.clients and cur_room.session.status != "running":
+            cur_room.dirty = False
+        cur_room.clients.add(client)
 
         # Notify existing peers that viewers changed
-        for peer in list(room.clients):
+        for peer in list(cur_room.clients):
             if peer is not client:
                 peer.enqueue_control({
                     "type": "room_event",
-                    "room_id": room.room_id,
+                    "room_id": cur_room.room_id,
                     "event": "viewers_changed",
-                    "data": {"viewers": room.viewer_names()},
+                    "data": {"viewers": cur_room.viewer_names()},
                 })
 
-        client.start_sender(on_dead=lambda dead_c: room.clients.discard(dead_c))
+        def _on_dead(dead_c: ConnectedClient) -> None:
+            _live_room().clients.discard(dead_c)
+            room.clients.discard(dead_c)
+
+        client.start_sender(on_dead=_on_dead)
 
         try:
             async for msg in ws:
@@ -828,20 +886,25 @@ def create_app(
                             "server_time": round(time.time(), 3),
                         })
                     elif mtype == "set_view":
+                        cur = _live_room()
                         vm = str(data.get("view_mode", "third_person"))
                         if vm in VALID_VIEW_MODES:
                             client.view_mode = vm
                             client.dirty = True
+                            cur.last_active_ts = time.time()
                         else:
                             client.enqueue_control({"type": "error", "code": "invalid_view", "message": f"Unsupported view_mode: {vm}"})
                     elif mtype == "focus_drone":
+                        cur = _live_room()
                         did = data.get("drone_id") or data.get("focus_drone_id")
-                        if did and room.session.world and str(did) in room.session.world.drones:
+                        if did and cur.session.world and str(did) in cur.session.world.drones:
                             client.focus_drone_id = str(did)
                             client.dirty = True
+                            cur.last_active_ts = time.time()
                         else:
                             client.enqueue_control({"type": "error", "code": "invalid_drone", "message": "Unknown drone_id"})
                     elif mtype == "orbit":
+                        cur = _live_room()
                         try:
                             if "azimuth" in data and data["azimuth"] is not None:
                                 client.orbit_azimuth = _finite_float(data["azimuth"], "azimuth", -3600.0, 3600.0) % 360.0
@@ -849,12 +912,14 @@ def create_app(
                                 client.orbit_elevation = max(-85.0, min(-4.0, _finite_float(data["elevation"], "elevation", -89.0, -1.0)))
                             if "distance" in data and data["distance"] is not None:
                                 client.orbit_distance = max(1.0, min(18.0, _finite_float(data["distance"], "distance", 0.5, 30.0)))
-                            if data.get("focus_drone_id") and room.session.world and str(data["focus_drone_id"]) in room.session.world.drones:
+                            if data.get("focus_drone_id") and cur.session.world and str(data["focus_drone_id"]) in cur.session.world.drones:
                                 client.focus_drone_id = str(data["focus_drone_id"])
                             client.dirty = True
+                            cur.last_active_ts = time.time()
                         except ValueError as exc:
                             client.enqueue_control({"type": "error", "code": "invalid_orbit", "message": str(exc)})
                     elif mtype == "set_stream":
+                        cur = _live_room()
                         try:
                             if "fps" in data and data["fps"] is not None:
                                 client.stream_fps = min(rm.stream_fps, _finite_float(data["fps"], "fps", 1.0, 30.0))
@@ -865,25 +930,28 @@ def create_app(
                             if "height" in data and data["height"] is not None:
                                 client.render_height = _int_range(data["height"], "height", 180, MAX_RENDER_HEIGHT) & ~1
                             client.dirty = True
+                            cur.last_active_ts = time.time()
                         except ValueError as exc:
                             client.enqueue_control({"type": "error", "code": "invalid_stream", "message": str(exc)})
                     elif mtype == "sim_control":
+                        cur = _live_room()
                         action = str(data.get("action", ""))
-                        if room.is_final_arena and user["role"] != "host":
+                        if cur.is_final_arena and user["role"] != "host":
                             client.enqueue_control({"type": "error", "code": "forbidden", "message": "Host privileges required to control Final Arena"})
                         else:
-                            prefix = "final_arena" if room.is_final_arena else ("host" if user["role"] == "host" and user.get("team_id") != room.room_id else "sim")
-                            code_num, res = await _execute_room_action(room.room_id, action, user, audit_prefix=prefix)
+                            prefix = "final_arena" if cur.is_final_arena else ("host" if user["role"] == "host" and user.get("team_id") != cur.room_id else "sim")
+                            code_num, res = await _execute_room_action(cur.room_id, action, user, audit_prefix=prefix)
                             if code_num >= 400:
                                 client.enqueue_control({"type": "error", "code": "sim_control_failed", "message": res.get("error") or res.get("message") or "Action failed"})
                     elif mtype == "seek_replay":
-                        if room.is_final_arena and user["role"] != "host":
+                        cur = _live_room()
+                        if cur.is_final_arena and user["role"] != "host":
                             client.enqueue_control({"type": "error", "code": "forbidden", "message": "Host privileges required"})
                         else:
                             try:
                                 idx = _int_range(data.get("frame_index", 0), "frame_index", 0, 100_000)
-                                await rm.run_in_gl(room.session.seek_replay, idx)
-                                room.mark_dirty()
+                                await rm.run_in_gl(cur.session.seek_replay, idx)
+                                cur.mark_dirty()
                             except ValueError as exc:
                                 client.enqueue_control({"type": "error", "code": "invalid_replay", "message": str(exc)})
                     else:
@@ -892,9 +960,11 @@ def create_app(
                     logger.warning("WebSocket error for %s in room %s: %s", user["username"], room_id, ws.exception())
                     break
         finally:
+            cur = _live_room()
+            cur.clients.discard(client)
             room.clients.discard(client)
             await client.close()
-            room.broadcast_event("viewers_changed", {"viewers": room.viewer_names()})
+            cur.broadcast_event("viewers_changed", {"viewers": cur.viewer_names()})
         return ws
 
     # ------------------------------------------------------------------
@@ -1007,6 +1077,7 @@ def create_app(
             db.add_audit_log(host["username"], "final_arena_load", f"Loaded teams: {arena.participating_teams}")
             tel = await rm.run_in_gl(arena.session.get_telemetry, True)
             arena.broadcast_event("status_changed", {"status": arena.session.status, "participating_teams": arena.participating_teams})
+            await rm.broadcast_room_now("final_arena")
             return web.json_response({
                 "ok": True,
                 "participating_teams": arena.participating_teams,

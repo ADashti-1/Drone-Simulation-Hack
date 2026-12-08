@@ -12,8 +12,9 @@ import unittest
 from aiohttp.test_utils import TestClient, TestServer
 
 from dronesim.competition.database import HackathonDatabase
-from dronesim.server.app import APP_DB_KEY, create_app
+from dronesim.server.app import APP_DB_KEY, APP_RM_KEY, create_app
 from dronesim.server.config import ServerConfig
+from dronesim.server.room_manager import FINAL_ARENA_PALETTE
 
 
 class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
@@ -529,6 +530,224 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
                     got_fhd = True
                     break
             self.assertTrue(got_fhd, "Client should receive updated 1920x1080 sim_frame after set_stream")
+
+    async def test_live_multi_drone_ws_spawn_focus_delete_and_running_restart(self):
+        # Verify neutral/cool Final Arena palette (zero purple/violet/indigo hexes)
+        self.assertEqual(
+            FINAL_ARENA_PALETTE,
+            ("#38bdf8", "#94a3b8", "#2dd4bf", "#60a5fa", "#cbd5e1", "#0ea5e9"),
+        )
+        for forbidden in ("#6366f1", "#a855f7", "#a78bfa"):
+            self.assertNotIn(forbidden, FINAL_ARENA_PALETTE)
+
+        rm = self.app[APP_RM_KEY]
+        self.assertFalse(await rm.broadcast_room_now("nonexistent_room"))
+
+        u = await self._register("fleet_pilot")
+        hu = {"Authorization": f"Bearer {u['token']}"}
+        team = (await (await self.client.post("/api/teams/create", json={"name": "LiveFleetTeam"}, headers=hu)).json())["team"]
+        tid = team["team_id"]
+        max_drones = rm.settings.max_drones_per_team
+
+        drones = (await (await self.client.get("/api/team/drones", headers=hu)).json())["drones"]
+        self.assertEqual(len(drones), 1)
+        cfg2 = dict(drones[0]["config"], drone_id="drone_2", name="Wingman 2")
+
+        # (a) Idle WS client receives immediate sim_frame with 2nd drone and can focus_drone on it
+        async with self.client.ws_connect(f"/ws/room/{tid}") as ws:
+            await ws.send_json({"type": "auth", "token": u["token"]})
+            self.assertEqual((await ws.receive_json())["type"], "auth_ok")
+            init_frame = await ws.receive_json()
+            self.assertEqual(init_frame["type"], "sim_frame")
+            self.assertEqual(set(init_frame["telemetry"]["drones"].keys()), {"drone_1"})
+
+            # Direct broadcast_room_now returns True when client connected
+            self.assertTrue(await rm.broadcast_room_now(tid))
+            direct_frame = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+            self.assertEqual(direct_frame["type"], "sim_frame")
+
+            r_add = await self.client.post("/api/team/drones", json={"config": cfg2, "code": ""}, headers=hu)
+            self.assertEqual(r_add.status, 200)
+            add_data = await r_add.json()
+            self.assertTrue(add_data["ok"])
+            self.assertEqual(add_data["drone_id"], "drone_2")
+            self.assertTrue(add_data["is_new"])
+            self.assertTrue(add_data["rebuilt"])
+            self.assertFalse(add_data["needs_restart"])
+            self.assertEqual(add_data["fleet_count"], 2)
+            self.assertEqual(add_data["max_drones"], max_drones)
+
+            got_fleet_evt = None
+            got_spawn_frame = None
+            for _ in range(10):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "room_event" and m.get("event") == "fleet_updated":
+                    got_fleet_evt = m["data"]
+                elif m.get("type") == "sim_frame" and "drone_2" in m["telemetry"]["drones"]:
+                    got_spawn_frame = m
+                if got_fleet_evt is not None and got_spawn_frame is not None:
+                    break
+            self.assertIsNotNone(got_fleet_evt, "Expected fleet_updated WS event after idle POST /api/team/drones")
+            self.assertIsNotNone(got_spawn_frame, "Expected immediate sim_frame containing drone_2 after idle add")
+            self.assertEqual(set(got_spawn_frame["telemetry"]["drones"].keys()), {"drone_1", "drone_2"})
+            self.assertTrue(got_fleet_evt["is_new"])
+            self.assertTrue(got_fleet_evt["rebuilt"])
+            self.assertFalse(got_fleet_evt["needs_restart"])
+            self.assertEqual(got_fleet_evt["fleet_count"], 2)
+            self.assertEqual(got_fleet_evt["max_drones"], max_drones)
+
+            # Focusing newly added drone_2 on the SAME WS connection must succeed (proves stale-room fix)
+            await ws.send_json({"type": "focus_drone", "drone_id": "drone_2"})
+            focused_frame = None
+            for _ in range(10):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "error":
+                    self.fail(f"Unexpected WS error when focusing newly added drone_2: {m}")
+                if m.get("type") == "sim_frame" and m.get("focus_drone_id") == "drone_2":
+                    focused_frame = m
+                    break
+            self.assertIsNotNone(focused_frame, "Expected sim_frame focused on newly added drone_2")
+
+            # Orbiting with newly added focus_drone_id must also succeed without error
+            await ws.send_json({"type": "orbit", "azimuth": 95.0, "focus_drone_id": "drone_2"})
+            orbited = False
+            for _ in range(8):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "error":
+                    self.fail(f"Unexpected WS error on orbit after rebuild: {m}")
+                if m.get("type") == "sim_frame" and m.get("focus_drone_id") == "drone_2":
+                    orbited = True
+                    break
+            self.assertTrue(orbited)
+
+            # Updating existing drone reports is_new=False, rebuilt=True, fleet_count=2
+            cfg2_upd = dict(cfg2, name="Wingman 2B")
+            r_upd = await self.client.post("/api/team/drones", json={"config": cfg2_upd, "code": ""}, headers=hu)
+            self.assertEqual(r_upd.status, 200)
+            upd_data = await r_upd.json()
+            self.assertFalse(upd_data["is_new"])
+            self.assertTrue(upd_data["rebuilt"])
+            self.assertEqual(upd_data["fleet_count"], 2)
+            # Drain update event + frame before delete
+            for _ in range(6):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "sim_frame" and m["telemetry"]["drones"].get("drone_2", {}).get("name") == "Wingman 2B":
+                    break
+
+            # (b) DELETE /api/team/drones/drone_2 on idle room rebuilds & immediately broadcasts 1-drone frame
+            r_del = await self.client.delete("/api/team/drones/drone_2", headers=hu)
+            self.assertEqual(r_del.status, 200)
+            del_data = await r_del.json()
+            self.assertTrue(del_data["ok"])
+            self.assertEqual(del_data["deleted_drone_id"], "drone_2")
+            self.assertTrue(del_data["rebuilt"])
+            self.assertFalse(del_data["needs_restart"])
+            self.assertEqual(del_data["fleet_count"], 1)
+            self.assertEqual(del_data["max_drones"], max_drones)
+
+            del_evt = None
+            del_frame = None
+            for _ in range(10):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "room_event" and m.get("event") == "fleet_updated" and m["data"].get("deleted_drone_id") == "drone_2":
+                    del_evt = m["data"]
+                elif m.get("type") == "sim_frame" and "drone_2" not in m["telemetry"]["drones"]:
+                    del_frame = m
+                if del_evt is not None and del_frame is not None:
+                    break
+            self.assertIsNotNone(del_evt, "Expected fleet_updated WS event after idle DELETE")
+            self.assertIsNotNone(del_frame, "Expected immediate sim_frame without drone_2 after idle DELETE")
+            self.assertEqual(set(del_frame["telemetry"]["drones"].keys()), {"drone_1"})
+            self.assertEqual(del_frame["focus_drone_id"], "drone_1")
+            self.assertTrue(del_evt["rebuilt"])
+            self.assertEqual(del_evt["fleet_count"], 1)
+            self.assertEqual(del_evt["max_drones"], max_drones)
+
+        # Confirm WS finally: cleaned up client from LIVE rebuilt ManagedRoom (not stale room)
+        await asyncio.sleep(0.05)
+        self.assertEqual(len(rm.rooms[tid].clients), 0)
+        self.assertFalse(await rm.broadcast_room_now(tid))
+
+        # (c) POST /api/team/drones while room is running returns needs_restart=True, rebuilt=False,
+        # and leaves active run uninterrupted until reset
+        async with self.client.ws_connect(f"/ws/room/{tid}") as ws:
+            await ws.send_json({"type": "auth", "token": u["token"]})
+            self.assertEqual((await ws.receive_json())["type"], "auth_ok")
+            self.assertEqual((await ws.receive_json())["type"], "sim_frame")
+
+            r_start = await self.client.post("/api/sim/start", headers=hu)
+            self.assertEqual(r_start.status, 200)
+
+            sim_time_before = 0.0
+            for _ in range(25):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "sim_frame" and m["telemetry"]["status"] == "running" and m["telemetry"]["sim_time"] > 0.0:
+                    sim_time_before = m["telemetry"]["sim_time"]
+                    break
+            self.assertGreater(sim_time_before, 0.0, "Simulation should be actively running")
+
+            running_room = rm.rooms[tid]
+            r_add_running = await self.client.post("/api/team/drones", json={"config": cfg2, "code": ""}, headers=hu)
+            self.assertEqual(r_add_running.status, 200)
+            run_add_data = await r_add_running.json()
+            self.assertTrue(run_add_data["ok"])
+            self.assertTrue(run_add_data["is_new"])
+            self.assertFalse(run_add_data["rebuilt"])
+            self.assertTrue(run_add_data["needs_restart"])
+            self.assertEqual(run_add_data["fleet_count"], 2)
+            self.assertEqual(run_add_data["max_drones"], max_drones)
+
+            # Active room object was NOT replaced and keeps running uninterrupted with drone_1 only
+            self.assertIs(rm.rooms[tid], running_room)
+            self.assertEqual(running_room.session.status, "running")
+
+            running_fleet_evt = None
+            still_running_frame = None
+            for _ in range(20):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "room_event" and m.get("event") == "fleet_updated":
+                    running_fleet_evt = m["data"]
+                elif (
+                    running_fleet_evt is not None
+                    and m.get("type") == "sim_frame"
+                    and m["telemetry"]["status"] == "running"
+                    and m["telemetry"]["sim_time"] >= sim_time_before
+                ):
+                    still_running_frame = m
+                    break
+            self.assertIsNotNone(running_fleet_evt)
+            self.assertTrue(running_fleet_evt["needs_restart"])
+            self.assertFalse(running_fleet_evt["rebuilt"])
+            self.assertTrue(running_fleet_evt["is_new"])
+            self.assertEqual(running_fleet_evt["fleet_count"], 2)
+            self.assertIsNotNone(still_running_frame)
+            self.assertEqual(set(still_running_frame["telemetry"]["drones"].keys()), {"drone_1"})
+
+            # Reset spawns full 2-drone fleet immediately and focus_drone works on the same WS
+            r_reset = await self.client.post("/api/sim/reset", headers=hu)
+            self.assertEqual(r_reset.status, 200)
+            self.assertEqual((await r_reset.json())["status"], "idle")
+            self.assertIsNot(rm.rooms[tid], running_room)
+
+            reset_frame = None
+            for _ in range(15):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "sim_frame" and m["telemetry"]["status"] == "idle" and "drone_2" in m["telemetry"]["drones"]:
+                    reset_frame = m
+                    break
+            self.assertIsNotNone(reset_frame, "Expected immediate idle sim_frame with both drones after reset")
+            self.assertEqual(set(reset_frame["telemetry"]["drones"].keys()), {"drone_1", "drone_2"})
+
+            await ws.send_json({"type": "focus_drone", "drone_id": "drone_2"})
+            post_reset_focus = None
+            for _ in range(10):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "error":
+                    self.fail(f"Unexpected WS error focusing drone_2 after reset: {m}")
+                if m.get("type") == "sim_frame" and m.get("focus_drone_id") == "drone_2":
+                    post_reset_focus = m
+                    break
+            self.assertIsNotNone(post_reset_focus)
 
 
 if __name__ == "__main__":

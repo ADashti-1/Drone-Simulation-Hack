@@ -1,4 +1,4 @@
-/* Interactive 3D Drone & Wiring Preview Renderer (HiDPI + Depth-Sorted Faces + Leak-Free) */
+/* Interactive 3D Drone & Wiring Preview Renderer (Graphite Palette, HiDPI, Depth-Sorted, Visibility-Aware RAF) */
 window.Drone3DViewer = (function () {
   class Viewer {
     constructor(canvas) {
@@ -37,13 +37,27 @@ window.Drone3DViewer = (function () {
         e.preventDefault();
         this.zoom = Math.max(0.55, Math.min(2.2, this.zoom * (e.deltaY > 0 ? 0.92 : 1.08)));
       };
+      this._onVisibilityChange = () => {
+        if (this._destroyed) return;
+        if (document.hidden) {
+          if (this._raf) {
+            cancelAnimationFrame(this._raf);
+            this._raf = null;
+          }
+        } else if (!this._raf) {
+          this._loop();
+        }
+      };
 
       canvas.addEventListener("mousedown", this._onMouseDown);
       window.addEventListener("mouseup", this._onMouseUp);
       window.addEventListener("mousemove", this._onMouseMove);
       canvas.addEventListener("wheel", this._onWheel, { passive: false });
+      document.addEventListener("visibilitychange", this._onVisibilityChange);
 
-      this._loop();
+      if (!document.hidden) {
+        this._loop();
+      }
     }
 
     setData(config, catalog, specs) {
@@ -61,6 +75,7 @@ window.Drone3DViewer = (function () {
       window.removeEventListener("mouseup", this._onMouseUp);
       window.removeEventListener("mousemove", this._onMouseMove);
       this.canvas.removeEventListener("wheel", this._onWheel);
+      document.removeEventListener("visibilitychange", this._onVisibilityChange);
     }
 
     _project(x, y, z, scale, cx, cy) {
@@ -134,7 +149,6 @@ window.Drone3DViewer = (function () {
         return { indices, avgDepth };
       });
 
-      // Painter's algorithm: draw farthest faces first (larger depth is further from camera)
       faces.sort((a, b) => b.avgDepth - a.avgDepth);
 
       const ctx = this.ctx;
@@ -153,13 +167,19 @@ window.Drone3DViewer = (function () {
     }
 
     _loop() {
-      if (this._destroyed) return;
+      if (this._destroyed || document.hidden) {
+        this._raf = null;
+        return;
+      }
       this._raf = requestAnimationFrame(() => this._loop());
       if (!this.canvas.isConnected) {
         this.destroy();
         return;
       }
-      this.propAngle += 0.16;
+      const reducedMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (!reducedMotion) {
+        this.propAngle += 0.16;
+      }
       const rect = this.canvas.getBoundingClientRect();
       if (rect.width < 20 || rect.height < 20) return;
 
@@ -176,13 +196,14 @@ window.Drone3DViewer = (function () {
 
     render(W, H) {
       const ctx = this.ctx;
-      ctx.clearRect(0, 0, W, H);
+      ctx.fillStyle = "#0f0f10";
+      ctx.fillRect(0, 0, W, H);
       const cx = W * 0.5, cy = H * 0.52;
 
       if (!this.config || !this.catalog) {
-        ctx.fillStyle = "#7c8ba1";
+        ctx.fillStyle = "#85858b";
         ctx.font = "12px monospace";
-        ctx.fillText("Loading 3D drone model...", cx - 75, cy);
+        ctx.fillText("Loading 3D drone model...", cx - 80, cy);
         return;
       }
 
@@ -194,35 +215,35 @@ window.Drone3DViewer = (function () {
       const span = Math.max(0.28, frame.arm_length_m * 2.2 + prop.diameter_inch * 0.0254);
       const scale = (Math.min(W, H) * 0.72 / span) * this.zoom;
 
-      // Ground reference grid
+      // Ground reference grid (Graphite hairline)
       const gridR = span * 0.55;
       for (let g = -3; g <= 3; g++) {
         const v = (g / 3) * gridR;
-        this._line3d([-gridR, v, -0.10], [gridR, v, -0.10], "rgba(148,163,184,0.10)", 1, scale, cx, cy);
-        this._line3d([v, -gridR, -0.10], [v, gridR, -0.10], "rgba(148,163,184,0.10)", 1, scale, cx, cy);
+        this._line3d([-gridR, v, -0.10], [gridR, v, -0.10], "rgba(237,237,237,0.08)", 1, scale, cx, cy);
+        this._line3d([v, -gridR, -0.10], [v, gridR, -0.10], "rgba(237,237,237,0.08)", 1, scale, cx, cy);
       }
       // Forward +X axis indicator
-      this._line3d([0, 0, 0], [frame.arm_length_m * 1.45, 0, 0], "rgba(34,197,94,0.7)", 1.5, scale, cx, cy, [4, 4]);
+      this._line3d([0, 0, 0], [frame.arm_length_m * 1.45, 0, 0], "rgba(76,195,138,0.75)", 1.5, scale, cx, cy, [4, 4]);
 
       // Central carbon chassis
-      this._box3d([0, 0, 0], frame.body_size_m, "rgba(24,31,43,0.95)", "#475569", scale, cx, cy);
+      this._box3d([0, 0, 0], frame.body_size_m, "rgba(35,35,37,0.96)", "#52525b", scale, cx, cy);
       // Battery pack
       const bo = this.config.battery_offset_m || [0, 0, 0.02];
-      this._box3d(bo, bat.dimensions_m, "rgba(59,130,246,0.22)", "#3b82f6", scale, cx, cy);
+      this._box3d(bo, bat.dimensions_m, "rgba(56,189,248,0.16)", "#38bdf8", scale, cx, cy);
 
       // 4 Arms + Motors + Propellers
       const propR = (prop.diameter_inch * 0.0254) * 0.5;
       const propCollide = this.specs && this.specs.prop_tip_clearance_m < 0.008;
       const mPos = frame.motor_positions;
       mPos.forEach((mp, idx) => {
-        this._line3d([0, 0, 0], mp, "#334155", 5, scale, cx, cy);
-        this._line3d([0, 0, 0], mp, "#64748b", 1.5, scale, cx, cy);
+        this._line3d([0, 0, 0], mp, "#2a2a2d", 5, scale, cx, cy);
+        this._line3d([0, 0, 0], mp, "#71717a", 1.5, scale, cx, cy);
         if (this.showWiring) {
-          this._line3d([0, 0, -0.008], [mp[0], mp[1], mp[2] - 0.005], "rgba(245,158,11,0.75)", 1.2, scale, cx, cy, [3, 2]);
+          this._line3d([0, 0, -0.008], [mp[0], mp[1], mp[2] - 0.005], "rgba(229,169,60,0.75)", 1.2, scale, cx, cy, [3, 2]);
         }
-        this._circle3d([mp[0], mp[1], mp[2] + 0.006], 0.016, "#94a3b8", "#1e293b", scale, cx, cy, 14);
-        const propCol = propCollide ? "#ef4444" : (this.config.color_hex || "#3b82f6");
-        const propFill = propCollide ? "rgba(239,68,68,0.18)" : "rgba(59,130,246,0.10)";
+        this._circle3d([mp[0], mp[1], mp[2] + 0.006], 0.016, "#a1a1a6", "#19191b", scale, cx, cy, 14);
+        const propCol = propCollide ? "#e5484d" : (this.config.color_hex || "#38bdf8");
+        const propFill = propCollide ? "rgba(229,72,77,0.18)" : "rgba(56,189,248,0.08)";
         this._circle3d([mp[0], mp[1], mp[2] + 0.020], propR, propCol, propFill, scale, cx, cy, 28);
         const ang = this.propAngle * (idx === 0 || idx === 3 ? 1 : -1) + idx;
         this._line3d(
@@ -232,16 +253,16 @@ window.Drone3DViewer = (function () {
         );
       });
 
-      // Sensors + wiring traces
+      // Sensors + wiring traces (zero purple)
       (this.config.sensors || []).forEach((s) => {
         const spec = this.catalog.sensors.find((x) => x.id === s.sensor_id);
         if (!spec) return;
         const off = s.offset_m || [0, 0, 0];
-        const col = spec.category === "camera" ? "#22c55e" : spec.category === "lidar" ? "#38bdf8" : "#a78bfa";
+        const col = spec.category === "camera" ? "#4cc38a" : spec.category === "lidar" ? "#38bdf8" : "#94a3b8";
         if (spec.category === "lidar") {
-          this._circle3d(off, 0.028, col, "rgba(56,189,248,0.28)", scale, cx, cy, 18);
+          this._circle3d(off, 0.028, col, "rgba(56,189,248,0.22)", scale, cx, cy, 18);
         } else {
-          this._box3d(off, [0.022, 0.024, 0.018], "rgba(15,23,42,0.92)", col, scale, cx, cy);
+          this._box3d(off, [0.022, 0.024, 0.018], "rgba(25,25,27,0.95)", col, scale, cx, cy);
         }
         if (this.showWiring) {
           this._line3d([0, 0, 0.01], off, col, 1.1, scale, cx, cy, [2, 2]);
@@ -253,11 +274,11 @@ window.Drone3DViewer = (function () {
         const gz = -(frame.body_size_m[2] * 0.5 + 0.016);
         const hw = grip.max_open_width_m * 0.42;
         const fl = grip.finger_length_m;
-        this._box3d([0, 0, gz], [0.04, hw * 2.2, 0.018], "#1e293b", "#f59e0b", scale, cx, cy);
-        this._line3d([0, hw, gz], [0, hw, gz - fl], "#f59e0b", 3.2, scale, cx, cy);
-        this._line3d([0, -hw, gz], [0, -hw, gz - fl], "#f59e0b", 3.2, scale, cx, cy);
+        this._box3d([0, 0, gz], [0.04, hw * 2.2, 0.018], "#19191b", "#e5a93c", scale, cx, cy);
+        this._line3d([0, hw, gz], [0, hw, gz - fl], "#e5a93c", 3.2, scale, cx, cy);
+        this._line3d([0, -hw, gz], [0, -hw, gz - fl], "#e5a93c", 3.2, scale, cx, cy);
         if (this.showWiring) {
-          this._line3d([0, 0, 0.005], [0, 0, gz], "#f59e0b", 1.3, scale, cx, cy, [3, 2]);
+          this._line3d([0, 0, 0.005], [0, 0, gz], "#e5a93c", 1.3, scale, cx, cy, [3, 2]);
         }
       }
 
@@ -265,7 +286,7 @@ window.Drone3DViewer = (function () {
       if (this.specs && this.specs.center_of_mass_m) {
         const com = this.specs.center_of_mass_m;
         const p = this._project(com[0], com[1], com[2], scale, cx, cy);
-        ctx.strokeStyle = "#f43f5e";
+        ctx.strokeStyle = "#e5484d";
         ctx.lineWidth = 1.6;
         ctx.beginPath();
         ctx.arc(p.sx, p.sy, 5, 0, Math.PI * 2);
@@ -274,17 +295,17 @@ window.Drone3DViewer = (function () {
         ctx.stroke();
       }
 
-      // Overlay legend
-      ctx.fillStyle = "rgba(148,163,184,0.88)";
-      ctx.font = "10.5px monospace";
-      ctx.fillText(`FRAME ${frame.size_inch}" · PROP ${prop.diameter_inch}" · ${bat.cells}S ${bat.capacity_mah}mAh · DRAG TO ORBIT`, 10, 18);
-      ctx.fillStyle = "#f43f5e";
-      ctx.fillText("+ CoM", 10, H - 10);
-      ctx.fillStyle = "#22c55e";
-      ctx.fillText("-- +X FWD", 66, H - 10);
+      // Overlay legend (sentence case, 12px mono)
+      ctx.fillStyle = "#a1a1a6";
+      ctx.font = "12px monospace";
+      ctx.fillText(`Frame ${frame.size_inch}" · Prop ${prop.diameter_inch}" · ${bat.cells}S ${bat.capacity_mah} mAh · Drag to orbit`, 12, 20);
+      ctx.fillStyle = "#e5484d";
+      ctx.fillText("+ CoM", 12, H - 12);
+      ctx.fillStyle = "#4cc38a";
+      ctx.fillText("-- Forward +X", 72, H - 12);
       if (this.showWiring) {
-        ctx.fillStyle = "#f59e0b";
-        ctx.fillText("-- WIRING", 142, H - 10);
+        ctx.fillStyle = "#e5a93c";
+        ctx.fillText("-- Wiring", 184, H - 12);
       }
     }
   }

@@ -81,6 +81,7 @@ class SimulationSession:
 
         self._autonomy_interval_s = 0.024  # ~42 Hz autonomy loop (physics runs at 250 Hz)
         self._last_autonomy_t = -1.0
+        self._closed: bool = False
         self._build_world()
 
     def _audit(self, event: str, detail: str) -> None:
@@ -95,6 +96,7 @@ class SimulationSession:
 
     def _build_world(self) -> None:
         with self._lock:
+            self._closed = False
             self._close_resources()
             self.world = assemble_world(
                 drone_configs=self.drone_configs,
@@ -161,6 +163,7 @@ class SimulationSession:
 
     def close(self) -> None:
         with self._lock:
+            self._closed = True
             self.status = "stopped"
             self._close_resources()
 
@@ -470,7 +473,7 @@ class SimulationSession:
           - 'top_down': overhead arena camera
         """
         with self._lock:
-            if self.world is None:
+            if self._closed or self.world is None:
                 return None
 
             target_did = (

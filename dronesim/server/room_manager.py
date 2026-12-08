@@ -26,8 +26,8 @@ logger = logging.getLogger("dronesim.rooms")
 
 EXAMPLES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "examples"))
 VALID_VIEW_MODES = frozenset({"third_person", "drone_fpv", "drone_fpv_secondary", "drone_fpv_sensor", "top_down", "lidar"})
-# Neutral/cool palette that does not trigger Track A orange hoop or Track B bright-green drop-zone detectors
-FINAL_ARENA_PALETTE = ("#3b82f6", "#6366f1", "#0ea5e9", "#a855f7", "#14b8a6", "#94a3b8")
+# Neutral/cool avionics palette that does not trigger Track A orange hoop or Track B bright-green drop-zone detectors
+FINAL_ARENA_PALETTE = ("#38bdf8", "#94a3b8", "#2dd4bf", "#60a5fa", "#cbd5e1", "#0ea5e9")
 
 _RENDER_PARAMS = inspect.signature(SimulationSession.render_view_jpeg_b64).parameters
 _SUPPORTS_CAMERA_OVERRIDES = "focus_drone_id" in _RENDER_PARAMS
@@ -212,6 +212,7 @@ class RoomManager:
         self._bg_task: Optional[asyncio.Task] = None
         self._running = False
         self._last_reap_ts = time.time()
+        self._room_broadcast_locks: Dict[str, asyncio.Lock] = {}
         # Dedicated single-thread executor preserves OpenGL context affinity without blocking aiohttp
         self._gl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dronesim-gl")
 
@@ -253,6 +254,7 @@ class RoomManager:
             await self.run_in_gl(self.final_arena.session.close)
             self.final_arena = None
 
+        self._room_broadcast_locks.clear()
         self._gl_executor.shutdown(wait=True)
 
     def default_code_for_track(self, track: Optional[str] = None) -> str:
@@ -630,6 +632,38 @@ class RoomManager:
             "seq": room.seq,
         }
 
+    def _get_broadcast_lock(self, room_id: str) -> asyncio.Lock:
+        lock = self._room_broadcast_locks.get(room_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._room_broadcast_locks[room_id] = lock
+        return lock
+
+    async def broadcast_room_now(self, room_id: str) -> bool:
+        """Immediately broadcast the latest frame/state for room_id to active WS clients."""
+        lock = self._get_broadcast_lock(room_id)
+        async with lock:
+            room = self.get_room_by_id(room_id)
+            if room is None or getattr(room.session, "_closed", False):
+                return False
+            active_clients: List[ConnectedClient] = []
+            for client in list(room.clients):
+                if client._closed or client.ws.closed:
+                    room.clients.discard(client)
+                    continue
+                active_clients.append(client)
+            if not active_clients:
+                if room.session.status != "running":
+                    room.dirty = False
+                return False
+            try:
+                sent = await self._broadcast_room(room, active_clients, time.monotonic())
+            except RuntimeError:
+                return False
+            if self.get_room_by_id(room_id) is room:
+                room.dirty = False
+            return sent
+
     async def _tick_loop(self) -> None:
         """Step active simulations on the GL thread and push dirty/running frames without idle flooding."""
         tick_period = 1.0 / self.stream_fps
@@ -642,6 +676,8 @@ class RoomManager:
 
             for room in all_rooms:
                 try:
+                    if self.get_room_by_id(room.room_id) is not room:
+                        continue
                     is_running = room.session.status == "running"
                     if is_running:
                         await self.run_in_gl(room.session.step_physics, 12)
@@ -653,22 +689,27 @@ class RoomManager:
                                 "status_changed",
                                 {"status": "completed", "sim_time": round(room.session.sim_time, 2)},
                             )
+                        is_running = room.session.status == "running"
 
                     if room.clients:
-                        due: List[ConnectedClient] = []
-                        for client in list(room.clients):
-                            if client._closed or client.ws.closed:
-                                room.clients.discard(client)
+                        lock = self._get_broadcast_lock(room.room_id)
+                        async with lock:
+                            if self.get_room_by_id(room.room_id) is not room:
                                 continue
-                            if client.dirty or room.dirty:
-                                if not is_running or client.dirty or (now_mono - client.last_sent_ts) >= (1.0 / client.stream_fps) - 0.005:
-                                    due.append(client)
-                        if due:
-                            await self._broadcast_room(room, due, now_mono)
-                            if not is_running:
+                            due: List[ConnectedClient] = []
+                            for client in list(room.clients):
+                                if client._closed or client.ws.closed:
+                                    room.clients.discard(client)
+                                    continue
+                                if client.dirty or room.dirty:
+                                    if not is_running or client.dirty or (now_mono - client.last_sent_ts) >= (1.0 / client.stream_fps) - 0.005:
+                                        due.append(client)
+                            if due:
+                                await self._broadcast_room(room, due, now_mono)
+                                if not is_running and self.get_room_by_id(room.room_id) is room:
+                                    room.dirty = False
+                            elif not is_running:
                                 room.dirty = False
-                        elif not is_running:
-                            room.dirty = False
                     else:
                         room.dirty = False
                 except Exception:
@@ -682,6 +723,9 @@ class RoomManager:
                     evicted = await self.run_in_gl(self._evict_idle_rooms_sync, False)
                     if evicted:
                         logger.info("Evicted %d idle simulation room(s)", evicted)
+                    for lock_rid, lock_obj in list(self._room_broadcast_locks.items()):
+                        if lock_rid != "final_arena" and lock_rid not in self.rooms and not lock_obj.locked():
+                            self._room_broadcast_locks.pop(lock_rid, None)
                     self.db.prune_expired_sessions()
                 except Exception:
                     logger.exception("Error during idle room/session cleanup")
@@ -694,13 +738,32 @@ class RoomManager:
         room: ManagedRoom,
         due_clients: List[ConnectedClient],
         now_mono: float,
-    ) -> None:
+    ) -> bool:
+        if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
+            return False
+
+        live_clients = [c for c in due_clients if not c._closed and not c.ws.closed and c in room.clients]
+        if not live_clients:
+            return False
+
         # Deduplicate camera renders across clients sharing the same view/focus/orbit/resolution/quality
         render_keys: Dict[Tuple[Any, ...], Tuple[str, Optional[str], float, float, float, int, int, int]] = {}
         client_keys: Dict[ConnectedClient, Tuple[Any, ...]] = {}
+        client_snapshots: Dict[ConnectedClient, Tuple[str, Optional[str], float, float, float, int, int, int]] = {}
 
-        for client in due_clients:
+        for client in live_clients:
             focus = client.focus_drone_id or room.session.focus_drone_id
+            snap = (
+                client.view_mode,
+                focus,
+                client.orbit_azimuth,
+                client.orbit_elevation,
+                client.orbit_distance,
+                client.jpeg_quality,
+                client.render_width,
+                client.render_height,
+            )
+            client_snapshots[client] = snap
             if client.view_mode == "third_person":
                 key: Tuple[Any, ...] = (
                     client.view_mode,
@@ -720,20 +783,13 @@ class RoomManager:
                 key = ("lidar",)
             client_keys[client] = key
             if key not in render_keys and client.view_mode != "lidar":
-                render_keys[key] = (
-                    client.view_mode,
-                    focus,
-                    client.orbit_azimuth,
-                    client.orbit_elevation,
-                    client.orbit_distance,
-                    client.jpeg_quality,
-                    client.render_width,
-                    client.render_height,
-                )
+                render_keys[key] = snap
 
         rendered: Dict[Tuple[Any, ...], Optional[str]] = {}
         if self.enable_camera_render and render_keys:
             for key, (vm, focus, az, el, dist, qual, rw, rh) in render_keys.items():
+                if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
+                    return False
                 rendered[key] = await self.run_in_gl(
                     self.render_for_client_sync,
                     room.session,
@@ -747,30 +803,58 @@ class RoomManager:
                     rh,
                 )
 
-        need_part = any(c.role != "host" for c in due_clients)
-        need_host = any(c.role == "host" for c in due_clients)
+        if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
+            return False
+
+        live_clients = [c for c in live_clients if not c._closed and not c.ws.closed and c in room.clients]
+        if not live_clients:
+            return False
+
+        need_part = any(c.role != "host" for c in live_clients)
+        need_host = any(c.role == "host" for c in live_clients)
         tel_part = await self.run_in_gl(room.session.get_telemetry, False) if need_part else None
         tel_host = await self.run_in_gl(room.session.get_telemetry, True) if need_host else None
 
+        if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
+            return False
+
         room.seq += 1
         viewers = room.viewer_names()
+        sent_any = False
 
-        for client in due_clients:
-            focus = client.focus_drone_id or room.session.focus_drone_id
+        for client in live_clients:
+            if client._closed or client.ws.closed or client not in room.clients:
+                room.clients.discard(client)
+                continue
+            vm, focus, az, el, dist, qual, rw, rh = client_snapshots[client]
             key = client_keys[client]
             payload = {
                 "type": "sim_frame",
                 "room_id": room.room_id,
                 "is_final_arena": room.is_final_arena,
-                "view_mode": client.view_mode,
+                "view_mode": vm,
                 "focus_drone_id": focus,
-                "render_width": client.render_width,
-                "render_height": client.render_height,
+                "render_width": rw,
+                "render_height": rh,
                 "frame_b64": rendered.get(key),
                 "telemetry": tel_host if client.role == "host" else tel_part,
                 "viewers": viewers,
                 "seq": room.seq,
             }
             client.enqueue_frame(payload)
-            client.dirty = False
+            current_snap = (
+                client.view_mode,
+                client.focus_drone_id or room.session.focus_drone_id,
+                client.orbit_azimuth,
+                client.orbit_elevation,
+                client.orbit_distance,
+                client.jpeg_quality,
+                client.render_width,
+                client.render_height,
+            )
+            if current_snap == client_snapshots[client]:
+                client.dirty = False
             client.last_sent_ts = now_mono
+            sent_any = True
+
+        return sent_any

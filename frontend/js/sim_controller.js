@@ -1,12 +1,12 @@
-/* Incremental Simulation Lab Controller (Zero Full-DOM Rebuilds, Multi-Drone Fleet Strip, Zero Listener Leaks) */
+/* Incremental Simulation Lab Controller (Zero Full-DOM Rebuilds, Multi-Drone Fleet Strip, GPU RPM Bars) */
 window.SimController = (function () {
   const VIEW_LABELS = {
-    third_person: "3rd-Person Orbit",
-    drone_fpv: "Front Camera (HD)",
-    drone_fpv_secondary: "Secondary Camera (HD)",
-    drone_fpv_sensor: "Raw CV Sensor",
+    third_person: "3rd-person orbit",
+    drone_fpv: "Front camera",
+    drone_fpv_secondary: "Secondary camera",
+    drone_fpv_sensor: "Raw CV sensor",
     lidar: "360° LiDAR",
-    top_down: "Top-Down Lab",
+    top_down: "Top-down lab",
   };
 
   function inferDroneStatus(drone, simStatus) {
@@ -17,21 +17,21 @@ window.SimController = (function () {
     return simStatus || "idle";
   }
 
-  function statusPillClass(st) {
-    if (st === "running") return "pill-green";
-    if (st === "error" || st === "crashed" || st === "timeout" || st === "depleted") return "pill-red";
-    if (st === "paused") return "pill-amber";
-    return "pill-muted";
+  function statusDotClass(st) {
+    if (st === "running") return "dot-green";
+    if (st === "error" || st === "crashed" || st === "timeout" || st === "depleted") return "dot-red";
+    if (st === "paused") return "dot-amber";
+    return "dot-muted";
   }
 
-  function wsPillInfo(wsStatus) {
+  function wsIndicatorInfo(wsStatus) {
     const st = (wsStatus && wsStatus.state) || "disconnected";
-    const lat = wsStatus && typeof wsStatus.latencyMs === "number" ? ` · ${wsStatus.latencyMs}ms` : "";
-    if (st === "connected") return { cls: "pill-green", text: `LIVE${lat}` };
-    if (st === "connecting" || st === "authenticating") return { cls: "pill-cyan", text: "CONNECTING" };
-    if (st === "reconnecting") return { cls: "pill-amber", text: "RECONNECTING" };
-    if (st === "error") return { cls: "pill-red", text: "STREAM ERROR" };
-    return { cls: "pill-muted", text: "OFFLINE" };
+    const lat = wsStatus && typeof wsStatus.latencyMs === "number" ? ` · ${wsStatus.latencyMs} ms` : "";
+    if (st === "connected") return { dot: "dot-green", text: `Live${lat}` };
+    if (st === "connecting" || st === "authenticating") return { dot: "dot-accent", text: "Connecting" };
+    if (st === "reconnecting") return { dot: "dot-amber", text: "Reconnecting" };
+    if (st === "error") return { dot: "dot-red", text: "Stream error" };
+    return { dot: "dot-muted", text: "Offline" };
   }
 
   class Controller {
@@ -39,6 +39,8 @@ window.SimController = (function () {
       this.app = null;
       this.mounted = false;
       this.focusDroneId = null;
+      this._pendingFocusDroneId = null;
+      this._pendingRestart = false;
       this.orbitState = { azimuth: 135, elevation: -24, distance: 4.2, dragging: false, lx: 0, ly: 0 };
       this._scrubberDragging = false;
       this._boundCleanup = [];
@@ -52,6 +54,8 @@ window.SimController = (function () {
 
     resetForRoomSwitch() {
       this.focusDroneId = null;
+      this._pendingFocusDroneId = null;
+      this._pendingRestart = false;
       this._lastFleetKeys = "";
       this._frameCount = 0;
       this._fps = 0;
@@ -130,7 +134,7 @@ window.SimController = (function () {
       const onFsChange = () => {
         const fsBtn = document.getElementById("sim-fullscreen-btn");
         if (fsBtn) {
-          fsBtn.textContent = document.fullscreenElement === vp ? "Exit Fullscreen" : "Fullscreen";
+          fsBtn.textContent = document.fullscreenElement === vp ? "Exit fullscreen" : "Fullscreen";
         }
       };
 
@@ -166,15 +170,95 @@ window.SimController = (function () {
         });
       }
 
+      this.syncFleetHeader();
+      this.setPendingRestart(this._pendingRestart);
       this.patchAll();
     }
 
     destroy() {
       this._boundCleanup.forEach((fn) => fn());
       this._boundCleanup = [];
+      this._lastFleetKeys = "";
       this.orbitState.dragging = false;
       this._scrubberDragging = false;
       this.mounted = false;
+    }
+
+    setPendingRestart(pending) {
+      this._pendingRestart = Boolean(pending);
+      const banner = document.getElementById("sim-fleet-pending-banner");
+      if (banner) {
+        banner.classList.toggle("hidden", !this._pendingRestart);
+      }
+    }
+
+    clearPendingRestart() {
+      this.setPendingRestart(false);
+    }
+
+    syncFleetHeader() {
+      if (!this.app) return;
+      const isTeamRoom = this.app.isTeamSimRoom();
+      const drones = this.app.teamDrones || [];
+      const maxDrones = this.app.getMaxDrones();
+      const count = isTeamRoom ? drones.length : Object.keys((this.app.simTelemetry && this.app.simTelemetry.drones) || {}).length;
+
+      const countEl = document.getElementById("sim-fleet-count");
+      if (countEl) {
+        countEl.textContent = isTeamRoom ? `${drones.length} / ${maxDrones}` : this.app.plural(count, "drone");
+      }
+
+      const addBtn = document.getElementById("sim-add-drone-btn");
+      if (addBtn && isTeamRoom) {
+        const atCap = drones.length >= maxDrones;
+        addBtn.disabled = atCap;
+        addBtn.title = atCap
+          ? `Fleet limit reached (${this.app.plural(maxDrones, "drone")})`
+          : "Add a drone to your team fleet";
+      }
+
+      const applyAllBtn = document.getElementById("sim-apply-all-btn");
+      if (applyAllBtn && isTeamRoom) {
+        applyAllBtn.classList.toggle("hidden", drones.length < 2);
+      }
+
+      const editCodeBtn = document.getElementById("sim-edit-code-btn");
+      if (editCodeBtn && isTeamRoom) {
+        editCodeBtn.classList.toggle("hidden", drones.length < 1);
+      }
+    }
+
+    onFleetMutated(res, opts = {}) {
+      if (!this.app) return;
+      this.syncFleetHeader();
+      const needsRestart = Boolean(res && res.needs_restart);
+      if (needsRestart) {
+        this.setPendingRestart(true);
+      } else {
+        this.setPendingRestart(false);
+      }
+
+      if (opts.focusDroneId && !needsRestart) {
+        const telDrones = (this.app.simTelemetry && this.app.simTelemetry.drones) || {};
+        if (telDrones[opts.focusDroneId]) {
+          this._pendingFocusDroneId = null;
+          this.selectFocusDrone(opts.focusDroneId);
+        } else {
+          this._pendingFocusDroneId = opts.focusDroneId;
+        }
+      }
+
+      if (opts.removedDroneId && this.focusDroneId === opts.removedDroneId && !needsRestart) {
+        const fallback = (this.app.teamDrones && this.app.teamDrones[0] && this.app.teamDrones[0].drone_id) || null;
+        this.focusDroneId = fallback;
+        if (fallback) {
+          window.ApiClient.setFocusDrone(fallback, this.orbitState);
+        }
+      }
+
+      // Force fleet strip refresh so remove buttons reflect latest drone count
+      this._lastFleetKeys = "";
+      this.patchAll();
     }
 
     selectFocusDrone(droneId) {
@@ -190,7 +274,7 @@ window.SimController = (function () {
       window.ApiClient.setViewMode(mode);
       document.querySelectorAll("[data-sim-view]").forEach((btn) => {
         const active = btn.dataset.simView === mode;
-        btn.classList.toggle("btn-primary", active);
+        btn.classList.toggle("btn-active", active);
         btn.classList.toggle("btn-outline", !active);
         btn.setAttribute("aria-pressed", String(active));
       });
@@ -201,7 +285,7 @@ window.SimController = (function () {
       const hint = document.getElementById("sim-orbit-hint");
       if (hint) {
         hint.textContent = mode === "third_person"
-          ? "Drag viewport to orbit · Scroll to zoom"
+          ? "Drag viewport to orbit · Scroll or pinch to zoom"
           : `${VIEW_LABELS[mode] || mode} feed`;
       }
       this.patchAll();
@@ -209,11 +293,11 @@ window.SimController = (function () {
 
     onWsStatus(wsStatus) {
       if (!this.mounted) return;
-      const pill = document.getElementById("sim-ws-pill");
-      const info = wsPillInfo(wsStatus);
-      if (pill) {
-        pill.className = `pill ${info.cls}`;
-        pill.textContent = info.text;
+      const ind = document.getElementById("sim-ws-pill");
+      const info = wsIndicatorInfo(wsStatus);
+      if (ind) {
+        ind.className = "status-indicator";
+        ind.innerHTML = `<span class="status-dot ${info.dot}"></span><span class="mono">${this.app ? this.app.esc(info.text) : info.text}</span>`;
       }
       const banner = document.getElementById("sim-stream-banner");
       if (banner) {
@@ -258,6 +342,15 @@ window.SimController = (function () {
         this._frameCount = 0;
         this._fpsTimer = now;
       }
+
+      const tel = frameMsg && frameMsg.telemetry;
+      if (this._pendingFocusDroneId && tel && tel.drones && tel.drones[this._pendingFocusDroneId]) {
+        const target = this._pendingFocusDroneId;
+        this._pendingFocusDroneId = null;
+        this.focusDroneId = target;
+        window.ApiClient.setFocusDrone(target, this.orbitState);
+      }
+
       if (!this.mounted) return;
       this.patchAll();
     }
@@ -277,7 +370,12 @@ window.SimController = (function () {
       const d = (this.focusDroneId && dronesObj[this.focusDroneId]) || {};
       const score = tel.score || {};
       const vm = this.app.simViewMode || "third_person";
-      const status = tel.status || "idle";
+      const status = String(tel.status || "idle").toLowerCase();
+
+      // Auto-clear pending restart banner once simulation returns to idle
+      if (this._pendingRestart && status === "idle") {
+        this.clearPendingRestart();
+      }
 
       // 1. Video frame or 360° LiDAR canvas
       const img = document.getElementById("sim-video-img");
@@ -301,47 +399,55 @@ window.SimController = (function () {
         }
       }
 
-      // 2. Top status pills, time, pause/resume toggle, viewers, error banner
-      const statusPill = document.getElementById("sim-status-pill");
-      if (statusPill) {
-        statusPill.className = `pill ${statusPillClass(status)}`;
-        statusPill.textContent = status.toUpperCase();
+      // 2. Top status indicators, time, single-primary control bar, viewers, error banner
+      const statusEl = document.getElementById("sim-status-pill");
+      if (statusEl) {
+        statusEl.className = "status-indicator";
+        statusEl.innerHTML = `<span class="status-dot ${statusDotClass(status)}"></span><span>${this.app.esc(this.app.formatStatus(status))}</span>`;
       }
       const timeEl = document.getElementById("sim-time-readout");
       if (timeEl) {
-        timeEl.textContent = `${Number(tel.sim_time || 0).toFixed(2)}s / ${tel.duration_s || 120}s`;
+        timeEl.textContent = `${Number(tel.sim_time || 0).toFixed(2)} s / ${tel.duration_s || 120} s`;
       }
+      const startBtn = document.getElementById("sim-start-btn");
       const pauseBtn = document.getElementById("sim-pause-btn");
+      if (startBtn) {
+        const startIsPrimary = status === "idle" || status === "stopped" || status === "error";
+        startBtn.className = `btn btn-sm ${startIsPrimary ? "btn-primary" : "btn-secondary"}`;
+      }
       if (pauseBtn) {
         const isPaused = status === "paused";
         pauseBtn.dataset.action = isPaused ? "resume" : "pause";
         pauseBtn.textContent = isPaused ? "Resume" : "Pause";
+        pauseBtn.className = `btn btn-sm ${isPaused ? "btn-primary" : "btn-secondary"}`;
       }
       const viewersEl = document.getElementById("sim-viewers");
       if (viewersEl) {
         const vs = this.app.simViewers || [];
-        viewersEl.textContent = vs.length ? `Viewers (${vs.length}): ${vs.join(", ")}` : "No viewers";
+        viewersEl.textContent = vs.length
+          ? `${this.app.plural(vs.length, "viewer")}: ${vs.join(", ")}`
+          : "No viewers";
       }
       const errBanner = document.getElementById("sim-error-banner");
       if (errBanner) {
         if (tel.error_message) {
-          errBanner.textContent = `Simulation Error: ${tel.error_message}`;
+          errBanner.textContent = `Simulation error: ${tel.error_message}`;
           errBanner.classList.remove("hidden");
         } else {
           errBanner.classList.add("hidden");
         }
       }
 
-      // 3. Viewport HUD chips
+      // 3. Viewport HUD chips (sentence case)
       const hudScore = document.getElementById("hud-score");
       if (hudScore) {
-        hudScore.textContent = `SCORE ${Number(score.total_score || 0).toFixed(1)}`;
+        hudScore.textContent = `Score ${Number(score.total_score || 0).toFixed(1)}`;
       }
       const hudProg = document.getElementById("hud-progress");
       if (hudProg) {
         hudProg.textContent = tel.track === "track_b"
-          ? `DISCOVERED ${score.objects_discovered || 0}/${score.objects_total || 0} · PICKED ${score.objects_picked_up || 0} · DELIVERED ${score.objects_delivered || 0}`
-          : `HOOPS ${score.hoops_completed || 0}/${score.hoops_total || 0} · COLLISIONS ${score.collisions || 0}`;
+          ? `Discovered ${score.objects_discovered || 0}/${score.objects_total || 0} · Picked ${score.objects_picked_up || 0} · Delivered ${score.objects_delivered || 0}`
+          : `Hoops ${score.hoops_completed || 0}/${score.hoops_total || 0} · Collisions ${score.collisions || 0}`;
       }
       const hudCam = document.getElementById("hud-camera-label");
       if (hudCam) {
@@ -352,11 +458,11 @@ window.SimController = (function () {
         hudCam.textContent = `${dLabel} · ${VIEW_LABELS[vm] || vm}${resLabel}${fpsLabel}`;
       }
 
-      // 4. Replay slider (guarded while user scrubs)
+      // 4. Replay slider
       const replayLabel = document.getElementById("sim-replay-label");
       const replayLen = tel.replay_length || 0;
       if (replayLabel) {
-        replayLabel.textContent = `REPLAY (${replayLen} frames)`;
+        replayLabel.textContent = `Replay · ${this.app.plural(replayLen, "frame")}`;
       }
       const slider = document.getElementById("replay-slider");
       if (slider && !this._scrubberDragging) {
@@ -366,7 +472,8 @@ window.SimController = (function () {
         slider.value = String(tel.replay_mode ? (tel.replay_index || 0) : maxIdx);
       }
 
-      // 5. Multi-Drone Fleet Strip (all drones visible simultaneously!)
+      // 5. Multi-Drone Fleet Strip & Header
+      this.syncFleetHeader();
       this._patchFleetStrip(dronesObj, droneIds, status);
 
       // 6. Focused Drone Telemetry Panel
@@ -389,35 +496,59 @@ window.SimController = (function () {
         return;
       }
 
-      const keySig = droneIds.join("|");
+      const isTeamRoom = this.app.isTeamSimRoom();
+      const teamIds = new Set((this.app.teamDrones || []).map((td) => td.drone_id));
+      const canRemove = isTeamRoom && (this.app.teamDrones || []).length > 1;
+      const keySig = `${droneIds.join("|")}::${canRemove ? "1" : "0"}::${Array.from(teamIds).join(",")}`;
+
       if (this._lastFleetKeys !== keySig) {
         this._lastFleetKeys = keySig;
         strip.innerHTML = droneIds.map((id) => {
           const drone = dronesObj[id] || {};
-          const color = drone.color_hex || "#3b82f6";
+          const color = drone.color_hex || "#38bdf8";
+          const showRemove = canRemove && teamIds.has(id);
           return `
-            <button type="button" class="fleet-card" data-fleet-id="${esc(id)}">
-              <div class="row-between">
-                <div class="row" style="gap:6px;min-width:0">
+            <div role="button" tabindex="0" class="fleet-card" data-fleet-id="${esc(id)}">
+              <div class="fleet-card-head">
+                <div class="fleet-card-identity">
                   <span class="drone-swatch" style="background:${esc(color)}"></span>
                   <span class="fleet-card-name">${esc(drone.name || id)}</span>
                 </div>
-                <span class="pill pill-muted" data-fc-status>IDLE</span>
+                <div class="fleet-card-right">
+                  <span class="status-indicator" data-fc-status>
+                    <span class="status-dot dot-muted"></span>
+                    <span>Idle</span>
+                  </span>
+                  ${showRemove ? `<button type="button" class="fleet-card-remove" data-fleet-remove="${esc(id)}" aria-label="Remove ${esc(drone.name || id)}" title="Remove drone">&times;</button>` : ""}
+                </div>
               </div>
               <div class="fleet-card-metrics mono">
                 <span data-fc-bat>--%</span>
-                <span data-fc-alt>--m</span>
+                <span data-fc-alt>-- m</span>
                 <span data-fc-rpm>0 rpm</span>
                 <span data-fc-score></span>
               </div>
               <div class="fleet-card-err hidden" data-fc-err></div>
-            </button>
+            </div>
           `;
         }).join("");
 
-        strip.querySelectorAll(".fleet-card").forEach((btn) => {
-          btn.addEventListener("click", () => {
-            this.selectFocusDrone(btn.dataset.fleetId);
+        strip.querySelectorAll(".fleet-card").forEach((card) => {
+          card.addEventListener("click", () => {
+            this.selectFocusDrone(card.dataset.fleetId);
+          });
+          card.addEventListener("keydown", (e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              this.selectFocusDrone(card.dataset.fleetId);
+            }
+          });
+        });
+
+        strip.querySelectorAll("[data-fleet-remove]").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            this.app.deleteTeamDrone(btn.dataset.fleetRemove);
           });
         });
       }
@@ -433,8 +564,7 @@ window.SimController = (function () {
         const st = inferDroneStatus(drone, simStatus);
         const stEl = card.querySelector("[data-fc-status]");
         if (stEl) {
-          stEl.className = `pill ${statusPillClass(st)}`;
-          stEl.textContent = st.toUpperCase();
+          stEl.innerHTML = `<span class="status-dot ${statusDotClass(st)}"></span><span>${esc(this.app.formatStatus(st))}</span>`;
         }
         const batEl = card.querySelector("[data-fc-bat]");
         if (batEl) {
@@ -445,7 +575,7 @@ window.SimController = (function () {
         const altEl = card.querySelector("[data-fc-alt]");
         if (altEl) {
           const alt = drone.ultrasonic ? drone.ultrasonic.distance_m : (drone.barometer ? drone.barometer.altitude_m : null);
-          altEl.textContent = alt !== null ? `${Number(alt).toFixed(2)}m` : "—";
+          altEl.textContent = alt !== null ? `${Number(alt).toFixed(2)} m` : "—";
         }
         const rpmEl = card.querySelector("[data-fc-rpm]");
         if (rpmEl) {
@@ -481,13 +611,13 @@ window.SimController = (function () {
       const esc = this.app.esc;
       const titleEl = document.getElementById("sim-focus-title");
       if (titleEl) {
-        titleEl.textContent = `Telemetry — ${d.name || this.focusDroneId || "No Drone"}`;
+        titleEl.textContent = `Telemetry · ${d.name || this.focusDroneId || "No drone"}`;
       }
-      const collPill = document.getElementById("sim-coll-pill");
-      if (collPill) {
+      const collEl = document.getElementById("sim-coll-pill");
+      if (collEl) {
         const colls = score.collisions || 0;
-        collPill.className = `pill ${colls > 0 ? "pill-red" : "pill-green"}`;
-        collPill.textContent = colls > 0 ? `${colls} COLL` : "CLEAR";
+        collEl.className = "status-indicator";
+        collEl.innerHTML = `<span class="status-dot ${colls > 0 ? "dot-red" : "dot-green"}"></span><span>${colls > 0 ? this.app.plural(colls, "collision") : "Clear"}</span>`;
       }
 
       const batVal = document.getElementById("sim-kpi-bat");
@@ -495,25 +625,26 @@ window.SimController = (function () {
       if (batVal) {
         const pct = d.battery_pct ?? 100;
         batVal.textContent = `${pct}%`;
-        batVal.style.color = pct < 25 ? "var(--accent-red)" : "var(--accent-green)";
+        batVal.className = `kpi-value kpi-sm ${pct < 25 ? "text-red" : "text-green"}`;
       }
-      if (batSub) batSub.textContent = `${d.battery_v ?? 0}V · ${d.current_a ?? 0}A`;
+      if (batSub) batSub.textContent = `${Number(d.battery_v ?? 0).toFixed(1)} V · ${Number(d.current_a ?? 0).toFixed(1)} A`;
 
       const altVal = document.getElementById("sim-kpi-alt");
       const altSub = document.getElementById("sim-kpi-alt-sub");
-      if (altVal) altVal.textContent = d.barometer ? `${d.barometer.altitude_m.toFixed(2)}m` : "N/A";
-      if (altSub) altSub.textContent = `Ultra: ${d.ultrasonic ? d.ultrasonic.distance_m.toFixed(2) + "m" : "N/A"}`;
+      if (altVal) altVal.textContent = d.barometer ? `${d.barometer.altitude_m.toFixed(2)} m` : "—";
+      if (altSub) altSub.textContent = `Ultra ${d.ultrasonic ? d.ultrasonic.distance_m.toFixed(2) + " m" : "—"}`;
 
       const enVal = document.getElementById("sim-kpi-energy");
       if (enVal) enVal.textContent = `${Number(d.energy_wh || 0).toFixed(2)}`;
 
-      // Motor RPM bars (in-place width + text update)
+      // Motor RPM bars (GPU transform scaleX — NEVER animates width)
       const rpms = d.motor_rpms || [0, 0, 0, 0];
       for (let i = 0; i < 4; i++) {
         const fill = document.getElementById(`sim-rpm-fill-${i}`);
         const num = document.getElementById(`sim-rpm-num-${i}`);
         const val = Number(rpms[i] || 0);
-        if (fill) fill.style.width = `${Math.min(100, (val / 24000) * 100)}%`;
+        const ratio = Math.max(0, Math.min(1, val / 24000));
+        if (fill) fill.style.transform = `scaleX(${ratio.toFixed(4)})`;
         if (num) num.textContent = String(Math.round(val));
       }
 
@@ -522,21 +653,21 @@ window.SimController = (function () {
       if (gripBox) {
         if (d.gripper) {
           gripBox.classList.remove("hidden");
-          gripBox.style.borderLeftColor = d.gripper.object_grasped_sensor ? "var(--accent-green)" : "var(--accent-amber)";
-          gripBox.innerHTML = `<div class="mono text-xs">GRIPPER: ${(d.gripper.opening_width_m * 1000).toFixed(1)}mm · Force ${d.gripper.grip_force_n}N · <strong class="${d.gripper.object_grasped_sensor ? "text-green" : "text-secondary"}">${d.gripper.object_grasped_sensor ? "GRASPED" : "OPEN"}</strong></div>`;
+          gripBox.className = `diag-item ${d.gripper.object_grasped_sensor ? "diag-ok" : "diag-warning"}`;
+          gripBox.innerHTML = `<div class="mono text-xs">Gripper ${(d.gripper.opening_width_m * 1000).toFixed(1)} mm · ${d.gripper.grip_force_n} N · <strong class="${d.gripper.object_grasped_sensor ? "text-green" : "text-secondary"}">${d.gripper.object_grasped_sensor ? "Grasped" : "Open"}</strong></div>`;
         } else {
           gripBox.classList.add("hidden");
         }
       }
 
-      // Scoring events (keep scroll stable if user scrolled up)
+      // Scoring events
       const evEl = document.getElementById("sim-events-log");
       if (evEl) {
         const events = score.events || [];
         const html = events.length === 0
-          ? `<div class="text-muted-xs">Awaiting mission events...</div>`
+          ? `<div class="text-muted-xs">Awaiting mission events</div>`
           : events.slice(-14).reverse().map((e) => `
-              <div>[${e.sim_time}s] <span class="${e.points >= 0 ? "text-green" : "text-red"}">${e.points >= 0 ? "+" : ""}${e.points}</span> ${esc(e.detail)}</div>
+              <div>[${e.sim_time} s] <span class="${e.points >= 0 ? "text-green" : "text-red"}">${e.points >= 0 ? "+" : ""}${e.points}</span> ${esc(e.detail)}</div>
             `).join("");
         if (evEl.dataset.prevHtml !== html) {
           evEl.dataset.prevHtml = html;
@@ -544,7 +675,7 @@ window.SimController = (function () {
         }
       }
 
-      // Focused drone autonomy console + Jump-to-IDE error button
+      // Focused drone autonomy console + jump-to-IDE error button
       const consoleEl = document.getElementById("sim-drone-console");
       const jumpBtn = document.getElementById("sim-jump-ide-err");
       if (jumpBtn) {
@@ -560,7 +691,7 @@ window.SimController = (function () {
       if (consoleEl) {
         const parts = [];
         if (d.last_error) {
-          parts.push(`<div class="text-red">ERR${d.error_line ? ` (Ln ${d.error_line})` : ""}: ${esc(d.last_error)}</div>`);
+          parts.push(`<div class="text-red">Error${d.error_line ? ` (line ${d.error_line})` : ""}: ${esc(d.last_error)}</div>`);
         }
         if (d.traceback) {
           parts.push(`<pre class="sim-tb">${esc(d.traceback)}</pre>`);
@@ -569,7 +700,7 @@ window.SimController = (function () {
         if (logs.length) {
           logs.slice(-15).forEach((l) => parts.push(`<div>&rsaquo; ${esc(l)}</div>`));
         } else if (!d.last_error) {
-          parts.push(`<div class="text-muted-xs">No logs yet. Use drone.log(...) in Python.</div>`);
+          parts.push(`<div class="text-muted-xs">No logs yet — call drone.log(...) in Python</div>`);
         }
         const html = parts.join("");
         if (consoleEl.dataset.prevHtml !== html) {
@@ -592,12 +723,12 @@ window.SimController = (function () {
       box.classList.remove("hidden");
       const esc = this.app.esc;
       box.innerHTML = `
-        <div class="panel-header"><span class="panel-title">Arena Team Standings</span></div>
-        <div class="stack-sm">
+        <div class="panel-header"><span class="panel-title">Arena team standings</span></div>
+        <div class="stack-xs">
           ${entries.map(([tid, ts]) => `
             <div class="row-between mono text-xs">
               <span>${esc(ts.team_name || tid)}</span>
-              <span class="text-green">${Number(ts.total_score || 0).toFixed(1)} pts · H:${ts.hoops_completed || 0} D:${ts.objects_delivered || 0} C:${ts.collisions || 0}</span>
+              <span class="text-green">${Number(ts.total_score || 0).toFixed(1)} pts · Hoops ${ts.hoops_completed || 0} · Delivered ${ts.objects_delivered || 0} · Collisions ${ts.collisions || 0}</span>
             </div>
           `).join("")}
         </div>

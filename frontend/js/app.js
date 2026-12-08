@@ -1,7 +1,7 @@
 /* Main Frontend Application Controller & State Coordinator */
 window.App = {
-  // Neutral/cool drone palette that never overlaps Track A orange hoops or Track B emerald drop zones
-  DRONE_PALETTE: ["#3b82f6", "#6366f1", "#64748b", "#0ea5e9", "#94a3b8", "#e2e8f0"],
+  // Graphite-compatible cool avionics drone palette (zero purple/indigo, zero overlap with Track A orange hoops or Track B emerald drop zones)
+  DRONE_PALETTE: ["#38bdf8", "#94a3b8", "#2dd4bf", "#60a5fa", "#cbd5e1", "#0ea5e9"],
 
   user: null,
   team: null,
@@ -50,6 +50,76 @@ window.App = {
     }[c]));
   },
 
+  plural(count, singular, pluralWord = null) {
+    const n = Number(count) || 0;
+    const word = n === 1 ? singular : (pluralWord || `${singular}s`);
+    return `${n} ${word}`;
+  },
+
+  formatStatus(status) {
+    const raw = String(status || "idle").toLowerCase();
+    const map = {
+      idle: "Idle",
+      running: "Running",
+      paused: "Paused",
+      stopped: "Stopped",
+      error: "Error",
+      crashed: "Crashed",
+      timeout: "Timeout",
+      depleted: "Depleted",
+      inactive: "Inactive",
+      standby: "Standby",
+      participant: "Participant",
+      host: "Host",
+      sandbox: "Sandbox",
+      runtime: "Runtime",
+    };
+    return map[raw] || (raw.charAt(0).toUpperCase() + raw.slice(1).replace(/_/g, " "));
+  },
+
+  formatTrack(track, short = false) {
+    if (track === "track_b") return short ? "Track B" : "Track B · Retrieval";
+    return short ? "Track A" : "Track A · Hoops";
+  },
+
+  formatRankingFormula(formula) {
+    const map = {
+      score_primary: "Score primary",
+      time_weighted: "Time weighted",
+      efficiency_weighted: "Energy efficiency",
+    };
+    return map[formula] || this.formatStatus(formula || "score_primary");
+  },
+
+  getCatalogItemName(group, id) {
+    if (!id) return "None";
+    const list = this.catalog && this.catalog[group];
+    if (Array.isArray(list)) {
+      const found = list.find((item) => item.id === id);
+      if (found && found.name) return found.name;
+    }
+    return String(id);
+  },
+
+  getMaxDrones() {
+    return Number((this.competition && this.competition.max_drones_per_team) || 3);
+  },
+
+  isTeamSimRoom() {
+    return Boolean(this.team && this.activeSimRoomId === this.team.team_id);
+  },
+
+  getRoomDisplayName(roomId) {
+    if (!roomId) return "Simulation room";
+    if (roomId === "final_arena") return "Final arena";
+    if (this.team && roomId === this.team.team_id) return this.team.name;
+    if (this.hostOverview && Array.isArray(this.hostOverview.rooms)) {
+      const match = this.hostOverview.rooms.find((r) => r.team && r.team.team_id === roomId);
+      if (match && match.team && match.team.name) return match.team.name;
+    }
+    return "Team room";
+  },
+
   toast(msg, kind = "info") {
     const c = document.getElementById("toast-container");
     if (!c) return;
@@ -91,7 +161,7 @@ window.App = {
       this.user = null;
       this.team = null;
       this.teamDrones = [];
-      this.toast("Session expired — please sign in again", "error");
+      this.toast("Session expired — sign in again", "error");
       this.showAuth();
     };
 
@@ -128,7 +198,6 @@ window.App = {
   },
 
   _initPwaAndDeepLinks() {
-    // Capture shareable team invite links (?join=A1B2C3)
     try {
       const params = new URLSearchParams(window.location.search);
       const joinCode = (params.get("join") || "").trim().toUpperCase();
@@ -137,7 +206,6 @@ window.App = {
       }
     } catch {}
 
-    // Restore initial view from URL hash (#ide, #sim, #builder, etc.)
     const initialHash = (window.location.hash || "").replace(/^#/, "").trim();
     if (this.VALID_VIEWS.has(initialHash)) {
       this.currentView = initialHash;
@@ -153,12 +221,10 @@ window.App = {
     window.addEventListener("hashchange", syncFromHash);
     window.addEventListener("popstate", syncFromHash);
 
-    // Register PWA Service Worker (works over HTTPS and localhost)
     if ("serviceWorker" in navigator && (window.location.protocol === "https:" || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")) {
       navigator.serviceWorker.register("./sw.js").catch(() => {});
     }
 
-    // Capture browser install prompt for native-like desktop/mobile install button
     window.addEventListener("beforeinstallprompt", (e) => {
       e.preventDefault();
       this._deferredInstallPrompt = e;
@@ -264,7 +330,6 @@ window.App = {
       });
     });
 
-    // Delegated click handler inside view-container (avoids unescaped inline JS strings)
     const vc = document.getElementById("view-container");
     if (vc) {
       vc.addEventListener("click", (e) => {
@@ -305,7 +370,6 @@ window.App = {
       });
     }
 
-    // Close server modal on backdrop click or Escape
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         this.closeServerModal();
@@ -325,14 +389,14 @@ window.App = {
       pill.className = `btn btn-xs server-pill ${status.reachable ? "server-online" : "server-offline"}`;
       const effective = status.effectiveUrl || status.customUrl || "";
       const hostLabel = effective ? effective.replace(/^https?:\/\//, "") : window.location.host;
-      pill.innerHTML = `<span class="status-dot"></span><span class="mono">${this.esc(hostLabel)}</span>`;
+      pill.innerHTML = `<span class="status-dot ${status.reachable ? "dot-green" : "dot-red"}"></span><span class="mono">${this.esc(hostLabel)}</span>`;
       pill.title = status.reachable
         ? `Connected to ${status.serverUrl}${status.info && status.info.version ? ` (v${status.info.version})` : ""}`
         : `Offline: ${status.error || "Cannot reach server"}`;
     }
     if (authStatus) {
-      authStatus.className = `pill ${status.reachable ? "pill-green" : "pill-red"}`;
-      authStatus.textContent = status.reachable ? "CONNECTED" : "UNREACHABLE";
+      authStatus.className = "status-indicator";
+      authStatus.innerHTML = `<span class="status-dot ${status.reachable ? "dot-green" : "dot-red"}"></span><span>${status.reachable ? "Connected" : "Unreachable"}</span>`;
     }
     if (authInput && document.activeElement !== authInput) {
       authInput.value = status.customUrl || "";
@@ -341,7 +405,7 @@ window.App = {
       modalInput.value = status.customUrl || "";
     }
     if (modalStatus) {
-      modalStatus.className = status.reachable ? "info-banner" : "error-banner";
+      modalStatus.className = `${status.reachable ? "info-banner" : "error-banner"} mb-3`;
       modalStatus.textContent = status.reachable
         ? `Connected to ${status.serverUrl}${status.info && status.info.version ? ` (v${status.info.version})` : ""}`
         : `Cannot reach ${status.serverUrl}: ${status.error || "Connection failed"}`;
@@ -364,8 +428,8 @@ window.App = {
     if (inp) {
       inp.value = window.ApiClient.manualServerUrl || "";
       inp.placeholder = window.ApiClient.defaultServerUrl
-        ? `Default: ${window.ApiClient.defaultServerUrl}`
-        : "Leave blank for same-origin (or https://...)";
+        ? window.ApiClient.defaultServerUrl
+        : "https://sim.example.com";
     }
     m.classList.remove("hidden");
     window.ApiClient.checkHealth();
@@ -401,8 +465,8 @@ window.App = {
     if (inp) {
       inp.value = window.ApiClient.manualServerUrl || "";
       inp.placeholder = window.ApiClient.defaultServerUrl
-        ? `Default: ${window.ApiClient.defaultServerUrl}`
-        : "Leave blank for this server (or https://...)";
+        ? window.ApiClient.defaultServerUrl
+        : "https://sim.example.com";
     }
   },
 
@@ -415,7 +479,7 @@ window.App = {
     this.authMode = mode;
     document.getElementById("tab-login").classList.toggle("active", mode === "login");
     document.getElementById("tab-register").classList.toggle("active", mode === "register");
-    document.getElementById("auth-submit-btn").textContent = mode === "login" ? "Sign In" : "Create Account";
+    document.getElementById("auth-submit-btn").textContent = mode === "login" ? "Sign in" : "Create account";
   },
 
   async submitAuth(e) {
@@ -485,7 +549,7 @@ window.App = {
     this.user = me;
     this.team = me.team;
     document.getElementById("ui-username").textContent = me.username;
-    document.getElementById("ui-user-meta").textContent = `${me.role.toUpperCase()}${me.team ? " · " + me.team.name : ""}`;
+    document.getElementById("ui-user-meta").textContent = `${this.formatStatus(me.role)}${me.team ? " · " + me.team.name : ""}`;
     const isHost = me.role === "host";
     document.getElementById("host-nav-btn").classList.toggle("hidden", !isHost);
     document.getElementById("host-nav-divider").classList.toggle("hidden", !isHost);
@@ -499,19 +563,25 @@ window.App = {
     const c = this.competition || {};
     const tp = document.getElementById("topbar-track-pill");
     if (tp) {
-      tp.textContent = c.track === "track_b" ? "TRACK B: RETRIEVAL" : "TRACK A: HOOPS";
-      tp.className = `pill ${c.track === "track_b" ? "pill-amber" : "pill-cyan"}`;
+      const isB = c.track === "track_b";
+      tp.innerHTML = `<span class="status-dot ${isB ? "dot-amber" : "dot-accent"}"></span><span>${this.esc(this.formatTrack(c.track))}</span>`;
     }
     const teamPill = document.getElementById("topbar-team-pill");
     if (teamPill) {
-      teamPill.textContent = this.team ? `TEAM: ${this.team.name}` : "NO TEAM";
-      teamPill.className = `pill ${this.team ? "pill-green" : "pill-muted"}`;
+      teamPill.innerHTML = `<span class="status-dot ${this.team ? "dot-green" : "dot-muted"}"></span><span>${this.esc(this.team ? this.team.name : "No team")}</span>`;
     }
     const sp = document.getElementById("topbar-sim-pill");
     if (sp) {
       const st = (this.simTelemetry && this.simTelemetry.status) || "idle";
-      sp.textContent = `SIM: ${st.toUpperCase()}`;
-      sp.className = `pill ${st === "running" ? "pill-green" : st === "error" ? "pill-red" : "pill-muted"}`;
+      const dotCls = st === "running" ? "dot-green"
+        : st === "paused" ? "dot-amber"
+        : (st === "error" || st === "crashed") ? "dot-red"
+        : "dot-muted";
+      sp.innerHTML = `<span class="status-dot ${dotCls}"></span><span>${this.esc(this.formatStatus(st))}</span>`;
+    }
+    const simCta = document.getElementById("topbar-sim-cta");
+    if (simCta) {
+      simCta.classList.toggle("hidden", this.currentView === "sim");
     }
   },
 
@@ -531,7 +601,6 @@ window.App = {
       this.editingDrone = JSON.parse(JSON.stringify(chosen.config));
       this.editingValidation = chosen.validation;
 
-      // Fix stale IDE drone selection when a drone is deleted
       const ideFound = this.teamDrones.find((d) => d.drone_id === this.uiState.ideDroneId);
       if (!ideFound) {
         this.uiState.ideDroneId = chosen.drone_id;
@@ -575,14 +644,34 @@ window.App = {
 
   _handleRoomEvent(msg) {
     const evt = msg.event || msg.kind || "";
+    const payload = (msg && msg.data && typeof msg.data === "object") ? msg.data : msg;
     if (evt === "fleet_updated") {
       this.refreshTeamDrones().then(() => {
-        if (this.currentView === "team" || this.currentView === "dashboard") this.render();
+        if (this.currentView === "sim" && window.SimController) {
+          window.SimController.syncFleetHeader();
+          if (payload && payload.needs_restart) {
+            window.SimController.setPendingRestart(true);
+          }
+        } else if (this.currentView === "ide" && window.IdeWorkspace) {
+          window.IdeWorkspace.syncDronePicker(true);
+        } else if (
+          this.currentView === "team" ||
+          this.currentView === "dashboard" ||
+          this.currentView === "builder" ||
+          this.currentView === "sensors"
+        ) {
+          this.render();
+        }
       });
     } else if (evt === "settings_updated") {
-      if (msg.settings) this.competition = msg.settings;
+      const nextSettings = (msg.data && msg.data.settings) || msg.settings;
+      if (nextSettings) this.competition = nextSettings;
       this.updateTopbar();
-      if (this.currentView === "competition" || this.currentView === "dashboard") this.render();
+      if (this.currentView === "sim" && window.SimController) {
+        window.SimController.syncFleetHeader();
+      } else if (this.currentView === "competition" || this.currentView === "dashboard" || this.currentView === "host") {
+        this.render();
+      }
     }
   },
 
@@ -620,17 +709,16 @@ window.App = {
       competition: "Competition",
       builder: "Drone Builder",
       catalog: "Component Library",
-      sensors: "Sensor Configuration",
+      sensors: "Sensors",
       ide: "Python IDE",
       sim: "Simulation Lab",
       team: "Team Room",
       leaderboard: "Leaderboard",
-      help: "API & Reference",
-      host: "Host Control Panel",
+      help: "API & Docs",
+      host: "Host Panel",
     };
     document.getElementById("page-title").textContent = titles[view] || view;
 
-    // Reset IDE full-bleed mode class on view-container
     const vc = document.getElementById("view-container");
     if (vc) vc.classList.toggle("view-container-ide", view === "ide");
 
@@ -716,7 +804,7 @@ window.App = {
     }
   },
 
-  // --- Team Actions ---
+  // --- Team & Multi-Drone Fleet Actions ---
   async createTeam() {
     const name = document.getElementById("new-team-name").value.trim();
     if (!name) return;
@@ -725,7 +813,7 @@ window.App = {
       this.team = d.team;
       this.activeSimRoomId = this.team.team_id;
       await this.loadUserSession();
-      this.toast(`Team '${this.team.name}' created`, "success");
+      this.toast(`Team ${this.team.name} created`, "success");
       this.render();
     } catch (e) {
       this.toast(e.message, "error");
@@ -741,7 +829,7 @@ window.App = {
       this.pendingJoinCode = "";
       this.activeSimRoomId = this.team.team_id;
       await this.loadUserSession();
-      this.toast(`Joined team '${this.team.name}'`, "success");
+      this.toast(`Joined team ${this.team.name}`, "success");
       this.render();
     } catch (e) {
       this.toast(e.message, "error");
@@ -765,40 +853,177 @@ window.App = {
     }
   },
 
-  async addTeamDrone() {
-    const idx = this.teamDrones.length + 1;
-    const base = this.editingDrone
-      ? JSON.parse(JSON.stringify(this.editingDrone))
-      : (this.teamDrones[0] ? JSON.parse(JSON.stringify(this.teamDrones[0].config)) : {});
-    base.drone_id = `drone_${idx}_${Date.now().toString().slice(-4)}`;
-    base.name = `Drone #${idx}`;
-    base.color_hex = this.DRONE_PALETTE[(idx - 1) % this.DRONE_PALETTE.length];
+  _pickNextDroneSlot() {
+    const usedNums = new Set();
+    const usedColors = new Set();
+    (this.teamDrones || []).forEach((d) => {
+      const idMatch = String(d.drone_id || "").match(/drone_(\d+)/i);
+      if (idMatch) usedNums.add(Number(idMatch[1]));
+      const nameMatch = String((d.config && d.config.name) || "").match(/\bdrone\s*#?(\d+)\b/i);
+      if (nameMatch) usedNums.add(Number(nameMatch[1]));
+      if (d.config && d.config.color_hex) {
+        usedColors.add(String(d.config.color_hex).toLowerCase());
+      }
+    });
+    let slot = 1;
+    while (usedNums.has(slot)) slot += 1;
+    const unusedColor = this.DRONE_PALETTE.find((c) => !usedColors.has(c.toLowerCase()));
+    const color = unusedColor || this.DRONE_PALETTE[(slot - 1) % this.DRONE_PALETTE.length];
+    return { slot, color };
+  },
 
-    // CRITICAL MULTI-DRONE FIX: Default to active track starter script, NEVER 01_basic_stabilization.py!
+  async addTeamDrone() {
+    if (!this.team) {
+      this.toast("Create or join a team first", "error");
+      return;
+    }
+    const maxDrones = this.getMaxDrones();
+    if (this.teamDrones.length >= maxDrones) {
+      this.toast(`Fleet limit reached (${this.plural(maxDrones, "drone")})`, "error");
+      return;
+    }
+
+    const { slot, color } = this._pickNextDroneSlot();
+    const focusedTeamDrone = (this.currentView === "sim" && window.SimController && window.SimController.focusDroneId)
+      ? this.teamDrones.find((d) => d.drone_id === window.SimController.focusDroneId)
+      : null;
+    const baseSource = focusedTeamDrone
+      ? focusedTeamDrone.config
+      : (this.editingDrone || (this.teamDrones[0] && this.teamDrones[0].config) || {});
+    const base = JSON.parse(JSON.stringify(baseSource));
+    base.drone_id = `drone_${slot}_${Date.now().toString().slice(-4)}`;
+    base.name = `Drone ${slot}`;
+    base.color_hex = color;
+
+    // Default to active track starter script
     const starterName = this.getDefaultTrackScriptName();
     const starterCode = (starterName && this.examples[starterName])
+      || (focusedTeamDrone && focusedTeamDrone.code)
       || (this.teamDrones[0] && this.teamDrones[0].code)
       || "def step(drone):\n    obs = drone.get_observation()\n    drone.set_motor_commands(*drone.stabilize_motors(target_altitude=1.5))\n";
 
     try {
-      await this.api("api/team/drones", {
+      const res = await this.api("api/team/drones", {
         method: "POST",
         body: JSON.stringify({ config: base, code: starterCode }),
       });
       await this.refreshTeamDrones();
-      this.toast(`Added ${base.name} with ${starterName || "active track script"}`, "success");
-      this.render();
+
+      if (this.currentView === "sim") {
+        // Non-destructive update: keep viewport, orbit state, and WS stream intact
+        if (window.SimController) {
+          window.SimController.onFleetMutated(res, {
+            focusDroneId: !res.needs_restart ? base.drone_id : null,
+          });
+        }
+        this.toast(
+          res.needs_restart
+            ? `Added ${base.name} — reset simulation to spawn`
+            : `Added ${base.name} to active fleet`,
+          "success"
+        );
+      } else if (this.currentView === "builder") {
+        this.selectEditingDrone(base.drone_id);
+        this.toast(`Added ${base.name}`, "success");
+      } else if (this.currentView === "ide") {
+        if (window.IdeWorkspace) window.IdeWorkspace.syncDronePicker(false);
+        this.toast(`Added ${base.name}`, "success");
+      } else {
+        this.toast(`Added ${base.name}`, "success");
+        this.render();
+      }
     } catch (e) {
       this.toast(e.message, "error");
     }
   },
 
   async deleteTeamDrone(droneId) {
+    if (!droneId) return;
+    if (this.teamDrones.length <= 1) {
+      this.toast("At least 1 drone is required in a team fleet", "error");
+      return;
+    }
+    const existing = this.teamDrones.find((d) => d.drone_id === droneId);
+    const label = (existing && existing.config && existing.config.name) || droneId;
     try {
-      await this.api(`api/team/drones/${encodeURIComponent(droneId)}`, { method: "DELETE" });
+      const res = await this.api(`api/team/drones/${encodeURIComponent(droneId)}`, { method: "DELETE" });
       await this.refreshTeamDrones();
-      this.toast("Removed drone");
-      this.render();
+
+      if (this.currentView === "sim") {
+        if (window.SimController) {
+          window.SimController.onFleetMutated(res, { removedDroneId: droneId });
+        }
+        this.toast(
+          res.needs_restart
+            ? `Removed ${label} — reset simulation to update pad`
+            : `Removed ${label}`
+        );
+      } else if (this.currentView === "ide") {
+        if (window.IdeWorkspace) window.IdeWorkspace.syncDronePicker(true);
+        this.toast(`Removed ${label}`);
+      } else {
+        this.toast(`Removed ${label}`);
+        this.render();
+      }
+    } catch (e) {
+      this.toast(e.message, "error");
+    }
+  },
+
+  async resetAndSpawnFleet() {
+    await this.simAction("reset");
+    if (window.SimController) {
+      window.SimController.clearPendingRestart();
+    }
+  },
+
+  openFocusedDroneInIde() {
+    const drones = this.teamDrones || [];
+    if (!drones.length) return;
+    const focusedId = window.SimController && window.SimController.focusDroneId;
+    const match = drones.find((d) => d.drone_id === focusedId) || drones[0];
+    this.uiState.ideDroneId = match.drone_id;
+    this.navigate("ide");
+  },
+
+  async syncFocusedScriptToAll() {
+    const drones = this.teamDrones || [];
+    if (drones.length < 2) return;
+    const focusedId = window.SimController && window.SimController.focusDroneId;
+    const source = drones.find((d) => d.drone_id === focusedId) || drones[0];
+    const code = source.code || "";
+
+    try {
+      const res = await this.api("api/team/drones", {
+        method: "POST",
+        body: JSON.stringify({
+          config: source.config,
+          code,
+          apply_to_all: true,
+        }),
+      });
+      const serverBulkApplied = Boolean(
+        res.applied_to_all ||
+        res.applied_count > 1 ||
+        (Array.isArray(res.updated_drones) && res.updated_drones.length > 1)
+      );
+      if (!serverBulkApplied) {
+        for (const d of drones) {
+          if (d.drone_id === source.drone_id) continue;
+          await this.api("api/team/drones", {
+            method: "POST",
+            body: JSON.stringify({ config: d.config, code }),
+          });
+        }
+      }
+      await this.refreshTeamDrones();
+      if (this.currentView === "sim" && window.SimController) {
+        window.SimController.onFleetMutated(res);
+      }
+      this.toast(
+        `Applied ${source.config.name} script to all ${this.plural(drones.length, "drone")}${res.needs_restart ? " — reset to apply" : ""}`,
+        "success"
+      );
     } catch (e) {
       this.toast(e.message, "error");
     }
@@ -825,7 +1050,6 @@ window.App = {
     } catch {}
 
     if (this.currentView === "builder" && !forceFullRender) {
-      // Patch specs, wiring, diagnostics & 3D canvas in place — keeps 3D orbit angle & input focus!
       ViewsBuilder.patchBuilderLive(this);
     } else {
       this.render();
@@ -883,7 +1107,9 @@ window.App = {
   async loadPreset(kind) {
     const id = this.editingDrone.drone_id;
     const keepColor = this.editingDrone.color_hex || this.DRONE_PALETTE[0];
+    let presetLabel = "3\" Micro";
     if (kind === "track_a") {
+      presetLabel = "5\" Track A";
       Object.assign(this.editingDrone, {
         name: "Vortex-5 Track A", frame_id: "frame_5in", motor_id: "motor_2207_1850kv",
         propeller_id: "prop_5x31", esc_id: "esc_45a", fc_id: "fc_f722", battery_id: "bat_4s_1550",
@@ -896,6 +1122,7 @@ window.App = {
         ],
       });
     } else if (kind === "track_b") {
+      presetLabel = "7\" Track B";
       Object.assign(this.editingDrone, {
         name: "Strider-7 Gripper", frame_id: "frame_7in", motor_id: "motor_2806_1300kv",
         propeller_id: "prop_7x35", esc_id: "esc_65a", fc_id: "fc_h743", battery_id: "bat_4s_2600",
@@ -929,7 +1156,7 @@ window.App = {
       this.editingDrone.wiring = res.wiring;
     } catch {}
     await this.revalidateEditingDrone(true);
-    this.toast(`Loaded ${kind.toUpperCase()} preset`, "success");
+    this.toast(`Loaded ${presetLabel} preset`, "success");
   },
 
   addSensor(sensorId) {
@@ -1010,7 +1237,17 @@ window.App = {
       } else {
         await this.api(`api/sim/${encodeURIComponent(action)}`, { method: "POST" });
       }
-      this.toast(`Simulation: ${action}`, "success");
+      if (action === "reset" && window.SimController) {
+        window.SimController.clearPendingRestart();
+      }
+      const labels = {
+        start: "Simulation started",
+        pause: "Simulation paused",
+        resume: "Simulation resumed",
+        stop: "Simulation stopped and recorded",
+        reset: "Simulation reset",
+      };
+      this.toast(labels[action] || `Simulation: ${action}`, "success");
     } catch (e) {
       this.toast(e.message, "error");
     }
@@ -1079,7 +1316,7 @@ window.App = {
     }
     try {
       await this.api("api/host/final-arena/load", { method: "POST", body: JSON.stringify({ team_ids: cbs }) });
-      this.toast(`Loaded ${cbs.length} team(s) into Final Arena`, "success");
+      this.toast(`Loaded ${this.plural(cbs.length, "team")} into Final arena`, "success");
       await this.refreshHostOverview(true);
     } catch (e) {
       this.toast(e.message, "error");
@@ -1089,7 +1326,7 @@ window.App = {
   async hostFinalControl(action) {
     try {
       await this.api("api/host/final-arena/control", { method: "POST", body: JSON.stringify({ action }) });
-      this.toast(`Final Arena: ${action}`, "success");
+      this.toast(`Final arena: ${action}`, "success");
       await this.refreshHostOverview(true);
     } catch (e) {
       this.toast(e.message, "error");

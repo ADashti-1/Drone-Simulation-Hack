@@ -1,20 +1,23 @@
-/* Python Autonomy IDE, Simulation Lab Skeleton, and Team Room Views */
+/* Python Autonomy IDE, Simulation Lab, and Team Room Views */
 window.ViewsSim = {
   renderIDE(app) {
     const drones = app.teamDrones || [];
     if (!drones.length) {
       return `
         <div class="panel empty-state">
-          <p>Create or join a team in Team Room first to edit Python autonomy scripts.</p>
+          <p>Create or join a team in Team Room first to edit Python autonomy scripts</p>
           <button type="button" class="btn btn-primary" onclick="App.navigate('team')">Go to Team Room</button>
         </div>
       `;
     }
 
+    const maxDrones = app.getMaxDrones();
+    const atCap = drones.length >= maxDrones;
     const activeId = app.uiState.ideDroneId || drones[0].drone_id;
     const active = drones.find((d) => d.drone_id === activeId) || drones[0];
     const examples = app.examples || {};
     const libs = window.IdeWorkspace ? window.IdeWorkspace.getPermittedLibraries(app) : [];
+    const sensorCount = (active.config.sensors || []).length + 1;
 
     return `
       <div class="ide-shell">
@@ -23,26 +26,27 @@ window.ViewsSim = {
         <!-- Top IDE Action Bar -->
         <div class="panel ide-toolbar">
           <div class="row">
-            <label class="sr-only" for="ide-drone-picker">Target Drone</label>
-            <select id="ide-drone-picker" class="input input-select-md" aria-label="Target Drone" onchange="IdeWorkspace.selectDrone(this.value)">
-              ${drones.map((d) => `<option value="${app.esc(d.drone_id)}" ${d.drone_id === active.drone_id ? "selected" : ""}>${app.esc(d.config.name)} (${app.esc(d.drone_id)})</option>`).join("")}
+            <label class="sr-only" for="ide-drone-picker">Target drone</label>
+            <select id="ide-drone-picker" class="input input-select-md" aria-label="Target drone" onchange="IdeWorkspace.selectDrone(this.value)">
+              ${drones.map((d) => `<option value="${app.esc(d.drone_id)}" ${d.drone_id === active.drone_id ? "selected" : ""}>${app.esc(d.config.name)}</option>`).join("")}
             </select>
+            <span id="ide-fleet-count" class="meta-text">${drones.length} / ${maxDrones}</span>
+            <button id="ide-add-drone-btn" type="button" class="btn btn-sm btn-outline" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
+            <span class="toolbar-sep" aria-hidden="true"></span>
             <select id="example-picker" class="input input-select-lg" aria-label="Load starter script" onchange="IdeWorkspace.loadExample(this.value)">
-              <option value="">Load example script...</option>
+              <option value="">Load example</option>
               ${Object.keys(examples).map((fname) => `<option value="${app.esc(fname)}">${app.esc(fname)}</option>`).join("")}
             </select>
-            <button type="button" class="btn btn-sm btn-outline" title="Upload local .py file" onclick="IdeWorkspace.triggerUpload()">Upload .py</button>
+            <button type="button" class="btn btn-sm btn-outline" title="Upload local .py file" onclick="IdeWorkspace.triggerUpload()">Upload</button>
             <button type="button" class="btn btn-sm btn-outline" title="Download script as .py" onclick="IdeWorkspace.downloadPy()">Download</button>
-            <button type="button" class="btn btn-sm btn-ghost" title="Revert unsaved draft to team saved version" onclick="IdeWorkspace.revertToSaved()">Revert</button>
+            <button type="button" class="btn btn-sm btn-ghost" title="Revert unsaved draft to saved version" onclick="IdeWorkspace.revertToSaved()">Revert</button>
             <button type="button" class="btn btn-sm btn-ghost" title="Reset editor to active track starter" onclick="IdeWorkspace.resetToTrackStarter()">Reset</button>
           </div>
           <div class="row">
             <button type="button" class="btn btn-sm btn-outline" title="Ctrl+Shift+V" onclick="IdeWorkspace.validate()">Validate</button>
-            <button type="button" class="btn btn-sm btn-primary" title="Ctrl+S" onclick="IdeWorkspace.save(false)">Save</button>
-            ${drones.length > 1 ? `
-              <button type="button" class="btn btn-sm btn-outline" title="Save this script to every drone in your team fleet" onclick="IdeWorkspace.save(true)">Apply to All (${drones.length})</button>
-            ` : ""}
-            <button type="button" class="btn btn-sm btn-success" title="Ctrl+Enter — validate, save, and launch simulation" onclick="IdeWorkspace.saveAndRun()">Save &amp; Run</button>
+            <button type="button" class="btn btn-sm btn-secondary" title="Ctrl+S" onclick="IdeWorkspace.save(false)">Save</button>
+            <button id="ide-apply-all-btn" type="button" class="btn btn-sm btn-outline ${drones.length < 2 ? "hidden" : ""}" title="Save this script to every drone in your team fleet" onclick="IdeWorkspace.save(true)">Apply to all (${drones.length})</button>
+            <button type="button" class="btn btn-sm btn-primary" title="Ctrl+Enter — validate, save, and launch simulation" onclick="IdeWorkspace.saveAndRun()">Save &amp; run</button>
           </div>
         </div>
 
@@ -53,9 +57,12 @@ window.ViewsSim = {
             <div class="ide-file-header">
               <div class="row">
                 <span id="ide-filename" class="mono ide-filename">autonomy_${app.esc(active.drone_id)}.py</span>
-                <span id="ide-dirty-badge" class="pill pill-green">SAVED</span>
+                <span id="ide-dirty-badge" class="status-indicator">
+                  <span class="status-dot dot-green"></span>
+                  <span>Saved</span>
+                </span>
               </div>
-              <div class="row mono text-muted-xs">
+              <div class="row meta-text">
                 <span id="ide-line-count">0 lines</span>
                 <span>&middot;</span>
                 <span id="ide-cursor-pos">Ln 1, Col 1</span>
@@ -72,17 +79,22 @@ window.ViewsSim = {
               <div class="ide-console-header">
                 <div class="row">
                   <button type="button" class="ide-console-tab active" data-tab="problems" onclick="IdeWorkspace.setConsoleTab('problems')">
-                    Problems <span id="ide-problems-count" class="pill pill-green">0</span>
+                    <span>Problems</span>
+                    <span id="ide-problems-count" class="meta-text">0</span>
                   </button>
                   <button type="button" class="ide-console-tab" data-tab="console" onclick="IdeWorkspace.setConsoleTab('console')">
-                    Drone Console
+                    <span>Drone console</span>
                   </button>
                   <button type="button" class="ide-console-tab" data-tab="snippets" onclick="IdeWorkspace.setConsoleTab('snippets')">
-                    Snippets
+                    <span>Snippets</span>
                   </button>
                 </div>
                 <div class="row">
-                  <span id="ide-validation-summary" class="ide-status-note">Ctrl+S Save · Ctrl+Enter Save &amp; Run · Ctrl+Space Autocomplete</span>
+                  <span id="ide-validation-summary" class="ide-status-note">
+                    <kbd>Ctrl+S</kbd> Save
+                    <kbd>Ctrl+Enter</kbd> Run
+                    <kbd>Ctrl+Space</kbd> Complete
+                  </span>
                   <button id="ide-console-toggle" type="button" class="btn btn-xs btn-ghost" aria-expanded="true" onclick="IdeWorkspace.toggleConsole()">Toggle</button>
                 </div>
               </div>
@@ -95,21 +107,21 @@ window.ViewsSim = {
           <!-- Right: Mounted Sensors + Complete API Reference -->
           <aside id="ide-side-pane" class="panel ide-side-pane">
             <div class="panel-header">
-              <span class="panel-title">Mounted Sensors</span>
-              <span class="pill pill-muted">${(active.config.sensors || []).length + 1}</span>
+              <span class="panel-title">Mounted sensors</span>
+              <span id="ide-sensor-count" class="meta-text">${sensorCount}</span>
             </div>
             <div id="ide-sensor-list" class="stack-xs">
-              <div class="sensor-chip"><span>IMU</span><span class="mono text-muted-xs">onboard accel + gyro</span></div>
-              ${(active.config.sensors || []).map((s) => `<div class="sensor-chip"><span>${app.esc(s.sensor_id)}</span><span class="mono text-muted-xs">@ ${app.esc(s.mount_name)}</span></div>`).join("")}
-              ${active.config.gripper_id ? `<div class="sensor-chip sensor-chip-amber"><span>Gripper</span><span class="mono text-muted-xs">${app.esc(active.config.gripper_id)}</span></div>` : ""}
+              <div class="sensor-chip"><span>IMU</span><span class="meta-text">onboard accel + gyro</span></div>
+              ${(active.config.sensors || []).map((s) => `<div class="sensor-chip"><span>${app.esc(app.getCatalogItemName("sensors", s.sensor_id))}</span><span class="meta-text">@ ${app.esc(s.mount_name)}</span></div>`).join("")}
+              ${active.config.gripper_id ? `<div class="sensor-chip sensor-chip-amber"><span>Gripper</span><span class="meta-text">${app.esc(app.getCatalogItemName("grippers", active.config.gripper_id))}</span></div>` : ""}
             </div>
 
-            <div class="panel-header" style="margin-top:12px">
-              <span class="panel-title">Drone API Reference</span>
-              <span class="mono text-muted-xs">Ctrl+Space</span>
+            <div class="panel-header mt-4">
+              <span class="panel-title">Drone API reference</span>
+              <kbd>Ctrl+Space</kbd>
             </div>
             <div class="api-ref-list mono">
-              <div class="api-ref-group">Entry Points</div>
+              <div class="api-ref-group">Entry points</div>
               <div><code>def step(drone):</code> / <code>on_step(drone)</code></div>
               <div><code>class AutonomousDrone: def step(self, drone)</code></div>
 
@@ -117,10 +129,10 @@ window.ViewsSim = {
               <div><code>drone.get_observation()</code> &rarr; Observation</div>
               <div><code>drone.stabilize_motors(target_altitude, target_pitch, target_roll, target_yaw_rate)</code></div>
               <div><code>drone.set_motor_commands(m1, m2, m3, m4)</code></div>
-              <div><code>drone.set_gripper(open_frac)</code> <span class="text-muted-xs">0=close 1=open</span></div>
+              <div><code>drone.set_gripper(open_frac)</code> <span class="text-muted-xs">0 close, 1 open</span></div>
               <div><code>drone.log(msg)</code> / <code>drone.hardware_info</code></div>
 
-              <div class="api-ref-group">Observation Fields</div>
+              <div class="api-ref-group">Observation fields</div>
               <div><code>obs.sim_time</code> <span class="text-muted-xs">float (s)</span></div>
               <div><code>obs.camera</code>, <code>obs.camera_secondary</code> <span class="text-muted-xs">RGB uint8</span></div>
               <div><code>obs.lidar</code> <span class="text-muted-xs">.angles .ranges .min/max_range_m</span></div>
@@ -132,13 +144,19 @@ window.ViewsSim = {
               <div><code>obs.motor_rpms</code>, <code>obs.installed_sensors</code>, <code>obs.has_gripper</code></div>
             </div>
 
-            <div class="panel-header" style="margin-top:12px">
-              <span class="panel-title">Shortcuts &amp; Modules</span>
+            <div class="panel-header mt-4">
+              <span class="panel-title">Shortcuts &amp; modules</span>
             </div>
             <div class="text-xs text-secondary stack-xs">
-              <div><kbd>Ctrl+S</kbd> Save · <kbd>Ctrl+Enter</kbd> Run · <kbd>Ctrl+/</kbd> Comment · <kbd>Ctrl+F</kbd> Find · <kbd>Ctrl+H</kbd> Replace</div>
-              <div class="chip-wrap" style="margin-top:4px">
-                ${libs.map((l) => `<span class="pill pill-muted">${app.esc(l)}</span>`).join("")}
+              <div class="row">
+                <kbd>Ctrl+S</kbd><span>Save</span>
+                <kbd>Ctrl+Enter</kbd><span>Run</span>
+                <kbd>Ctrl+/</kbd><span>Comment</span>
+                <kbd>Ctrl+F</kbd><span>Find</span>
+                <kbd>Ctrl+H</kbd><span>Replace</span>
+              </div>
+              <div class="chip-wrap mt-1">
+                ${libs.map((l) => `<span class="pill pill-muted mono">${app.esc(l)}</span>`).join("")}
               </div>
             </div>
           </aside>
@@ -152,7 +170,7 @@ window.ViewsSim = {
     if (!roomId) {
       return `
         <div class="panel empty-state">
-          <p>Create or join a team in Team Room to open your simulation lab, or inspect a room from the Host Control Panel.</p>
+          <p>Create or join a team in Team Room to open your simulation lab, or inspect a room from the Host Panel</p>
           <button type="button" class="btn btn-primary" onclick="App.navigate('team')">Go to Team Room</button>
         </div>
       `;
@@ -162,44 +180,79 @@ window.ViewsSim = {
     const isFinal = roomId === "final_arena";
     const isHost = app.user && app.user.role === "host";
     const canControl = !isFinal || isHost;
+    const isTeamRoom = app.isTeamSimRoom();
+    const drones = app.teamDrones || [];
+    const maxDrones = app.getMaxDrones();
+    const atCap = drones.length >= maxDrones;
+    const roomTitle = app.getRoomDisplayName(roomId);
+
     const viewButtons = [
-      ["third_person", "3rd-Person Orbit"],
-      ["drone_fpv", "Front Camera"],
-      ["drone_fpv_secondary", "Secondary Cam"],
+      ["third_person", "Orbit"],
+      ["drone_fpv", "Front cam"],
+      ["drone_fpv_secondary", "Secondary"],
       ["drone_fpv_sensor", "Raw CV"],
       ["lidar", "360° LiDAR"],
-      ["top_down", "Top-Down"],
+      ["top_down", "Top-down"],
     ];
     const activePreset = (window.ApiClient && window.ApiClient.streamPreset) || "720p";
 
     return `
       <div class="stack">
         <!-- Control Bar -->
-        <div class="panel row-between">
+        <div class="panel panel-compact row-between">
           <div class="row">
-            <span class="pill ${isFinal ? "pill-amber" : "pill-cyan"}">${isFinal ? "FINAL ARENA" : `ROOM: ${app.esc(roomId)}`}</span>
-            <span id="sim-status-pill" class="pill pill-muted">IDLE</span>
-            <span id="sim-ws-pill" class="pill pill-muted">CONNECTING</span>
-            <span id="sim-time-readout" class="mono text-secondary text-sm">0.00s / 120s</span>
+            <span class="panel-title">${app.esc(roomTitle)}</span>
+            <span class="toolbar-sep" aria-hidden="true"></span>
+            <span id="sim-status-pill" class="status-indicator">
+              <span class="status-dot dot-muted"></span>
+              <span>Idle</span>
+            </span>
+            <span id="sim-ws-pill" class="status-indicator">
+              <span class="status-dot dot-accent"></span>
+              <span class="mono">Connecting</span>
+            </span>
+            <span class="toolbar-sep" aria-hidden="true"></span>
+            <span id="sim-time-readout" class="meta-text">0.00 s / 120 s</span>
           </div>
           <div class="row">
             ${canControl ? `
-              <button type="button" class="btn btn-sm btn-success" onclick="App.simAction('start')">Start</button>
-              <button id="sim-pause-btn" type="button" class="btn btn-sm btn-amber" data-action="pause" onclick="App.simAction(this.dataset.action)">Pause</button>
-              <button type="button" class="btn btn-sm btn-danger" onclick="App.simAction('stop')">Stop &amp; Record</button>
-              <button type="button" class="btn btn-sm btn-outline" onclick="App.simAction('reset')">Reset</button>
-            ` : `<span class="pill pill-muted">Spectator View</span>`}
+              <button id="sim-start-btn" type="button" class="btn btn-sm btn-primary" onclick="App.simAction('start')">Start</button>
+              <button id="sim-pause-btn" type="button" class="btn btn-sm btn-secondary" data-action="pause" onclick="App.simAction(this.dataset.action)">Pause</button>
+              <button id="sim-stop-btn" type="button" class="btn btn-sm btn-danger" onclick="App.simAction('stop')">Stop &amp; record</button>
+              <button id="sim-reset-btn" type="button" class="btn btn-sm btn-outline" onclick="App.simAction('reset')">Reset</button>
+            ` : `<span class="meta-text">Spectator view</span>`}
           </div>
         </div>
 
         <div id="sim-stream-banner" class="info-banner hidden"></div>
         <div id="sim-error-banner" class="error-banner hidden"></div>
 
+        <!-- Pending Restart Banner (shown when fleet changes during an active run) -->
+        <div id="sim-fleet-pending-banner" class="fleet-pending-banner hidden" role="status">
+          <div class="row">
+            <span class="status-dot dot-amber"></span>
+            <span>Fleet changed during an active run — reset to spawn the updated fleet on the pad</span>
+          </div>
+          <button type="button" class="btn btn-sm btn-primary" onclick="App.resetAndSpawnFleet()">Reset &amp; spawn fleet</button>
+        </div>
+
         <!-- Multi-Drone Fleet Strip -->
-        <div class="panel stack-xs">
+        <div class="panel panel-compact stack-sm">
           <div class="row-between">
-            <span class="panel-title">Active Fleet (click a drone to focus camera &amp; telemetry)</span>
-            <span id="sim-viewers" class="mono text-muted-xs">No viewers</span>
+            <div class="row">
+              <span class="panel-title">Active fleet</span>
+              <span id="sim-fleet-count" class="meta-text">${isTeamRoom ? `${drones.length} / ${maxDrones}` : "0 drones"}</span>
+              <span class="text-muted-sm">Click a drone to focus camera and telemetry</span>
+            </div>
+            <div class="row">
+              <span id="sim-viewers" class="meta-text">No viewers</span>
+              ${isTeamRoom && canControl ? `
+                <span class="toolbar-sep" aria-hidden="true"></span>
+                <button id="sim-edit-code-btn" type="button" class="btn btn-sm btn-outline ${drones.length < 1 ? "hidden" : ""}" onclick="App.openFocusedDroneInIde()">Edit code</button>
+                <button id="sim-apply-all-btn" type="button" class="btn btn-sm btn-outline ${drones.length < 2 ? "hidden" : ""}" onclick="App.syncFocusedScriptToAll()">Apply script to all</button>
+                <button id="sim-add-drone-btn" type="button" class="btn btn-sm btn-secondary" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
+              ` : ""}
+            </div>
           </div>
           <div id="sim-fleet-strip" class="fleet-strip">
             <div class="text-muted-sm">Connecting to simulation room...</div>
@@ -210,9 +263,9 @@ window.ViewsSim = {
           <!-- Left: Viewport + View Switcher + Replay -->
           <div class="panel stack-sm">
             <div class="row-between sim-vp-toolbar">
-              <div class="row" style="flex-wrap:wrap">
+              <div class="row">
                 ${viewButtons.map(([k, lbl]) => `
-                  <button type="button" class="btn btn-sm ${vm === k ? "btn-primary" : "btn-outline"}"
+                  <button type="button" class="btn btn-sm ${vm === k ? "btn-active" : "btn-outline"}"
                           data-sim-view="${k}" aria-pressed="${vm === k}" onclick="SimController.setViewMode('${k}')">${lbl}</button>
                 `).join("")}
               </div>
@@ -227,28 +280,28 @@ window.ViewsSim = {
               </div>
             </div>
             <div class="row-between">
-              <span id="sim-orbit-hint" class="mono text-muted-xs">Drag viewport to orbit · Scroll or pinch to zoom</span>
+              <span id="sim-orbit-hint" class="meta-text">Drag viewport to orbit · Scroll or pinch to zoom</span>
             </div>
 
             <div class="sim-viewport-wrap" id="sim-viewport">
-              <img id="sim-video-img" class="hidden" alt="MuJoCo Simulation Feed" />
+              <img id="sim-video-img" class="hidden" alt="MuJoCo simulation feed" />
               <canvas id="sim-lidar-canvas" class="${vm === "lidar" ? "" : "hidden"}"></canvas>
               <div id="sim-viewport-empty" class="sim-viewport-empty">
-                <span class="mono text-muted-sm">Awaiting simulation frame...</span>
+                <span class="meta-text">Awaiting simulation frame...</span>
               </div>
               <div class="sim-hud-overlay">
-                <span class="hud-chip" id="hud-score">SCORE 0.0</span>
-                <span class="hud-chip" id="hud-progress">READY</span>
+                <span class="hud-chip" id="hud-score">Score 0.0</span>
+                <span class="hud-chip" id="hud-progress">Ready</span>
               </div>
               <div class="sim-hud-bottom">
-                <span class="hud-chip hud-chip-subtle" id="hud-camera-label">3rd-Person Orbit</span>
+                <span class="hud-chip hud-chip-subtle" id="hud-camera-label">3rd-person orbit</span>
               </div>
             </div>
 
-            <div class="row" style="gap:10px">
-              <span id="sim-replay-label" class="mono text-muted-xs">REPLAY (0 frames)</span>
-              <input id="replay-slider" type="range" min="0" max="0" value="0" disabled
-                     aria-label="Replay frame scrubber" style="flex:1" onchange="App.seekReplay(this.value)" />
+            <div class="replay-bar">
+              <span id="sim-replay-label" class="meta-text">Replay · 0 frames</span>
+              <input id="replay-slider" type="range" class="replay-slider" min="0" max="0" value="0" disabled
+                     aria-label="Replay frame scrubber" onchange="App.seekReplay(this.value)" />
             </div>
           </div>
 
@@ -259,18 +312,21 @@ window.ViewsSim = {
             <div class="panel stack-sm">
               <div class="panel-header">
                 <span id="sim-focus-title" class="panel-title">Telemetry</span>
-                <span id="sim-coll-pill" class="pill pill-green">CLEAR</span>
+                <span id="sim-coll-pill" class="status-indicator">
+                  <span class="status-dot dot-green"></span>
+                  <span>Clear</span>
+                </span>
               </div>
-              <div class="grid-3" style="gap:6px">
+              <div class="grid-tel-kpis">
                 <div class="kpi kpi-compact">
                   <div class="kpi-label">Battery</div>
                   <div id="sim-kpi-bat" class="kpi-value kpi-sm text-green">100%</div>
-                  <div id="sim-kpi-bat-sub" class="kpi-sub">0V · 0A</div>
+                  <div id="sim-kpi-bat-sub" class="kpi-sub">0.0 V · 0.0 A</div>
                 </div>
                 <div class="kpi kpi-compact">
-                  <div class="kpi-label">Baro Alt</div>
-                  <div id="sim-kpi-alt" class="kpi-value kpi-sm">N/A</div>
-                  <div id="sim-kpi-alt-sub" class="kpi-sub">Ultra: N/A</div>
+                  <div class="kpi-label">Baro alt</div>
+                  <div id="sim-kpi-alt" class="kpi-value kpi-sm">—</div>
+                  <div id="sim-kpi-alt-sub" class="kpi-sub">Ultra —</div>
                 </div>
                 <div class="kpi kpi-compact">
                   <div class="kpi-label">Energy</div>
@@ -280,33 +336,33 @@ window.ViewsSim = {
               </div>
 
               <div>
-                <div class="kpi-label" style="margin-bottom:4px">Motor RPM (M1 FL · M2 FR · M3 RL · M4 RR)</div>
+                <div class="kpi-label mb-2">Motor RPM · M1 FL · M2 FR · M3 RL · M4 RR</div>
                 ${[0, 1, 2, 3].map((i) => `
-                  <div class="row" style="gap:6px;margin-bottom:3px">
-                    <span class="mono text-muted-xs" style="width:24px">M${i + 1}</span>
-                    <div class="rpm-bar-track" style="flex:1"><div id="sim-rpm-fill-${i}" class="rpm-bar-fill" style="width:0%"></div></div>
-                    <span id="sim-rpm-num-${i}" class="mono text-xs" style="width:52px;text-align:right">0</span>
+                  <div class="rpm-row">
+                    <span class="meta-text rpm-label">M${i + 1}</span>
+                    <div class="rpm-bar-track"><div id="sim-rpm-fill-${i}" class="rpm-bar-fill"></div></div>
+                    <span id="sim-rpm-num-${i}" class="mono text-xs rpm-val">0</span>
                   </div>
                 `).join("")}
               </div>
 
-              <div id="sim-gripper-box" class="diag-item hidden" style="padding:7px 9px"></div>
+              <div id="sim-gripper-box" class="diag-item hidden"></div>
 
               <div>
-                <div class="kpi-label" style="margin-bottom:4px">Mission Events</div>
-                <div id="sim-events-log" class="log-console" style="max-height:110px">
-                  <div class="text-muted-xs">Awaiting mission events...</div>
+                <div class="kpi-label mb-1">Mission events</div>
+                <div id="sim-events-log" class="log-console log-console-sm">
+                  <div class="text-muted-xs">Awaiting mission events</div>
                 </div>
               </div>
 
               <div>
-                <div class="row-between" style="margin-bottom:4px">
-                  <span class="kpi-label">Autonomy Console</span>
+                <div class="row-between mb-1">
+                  <span class="kpi-label">Autonomy console</span>
                   <button id="sim-jump-ide-err" type="button" class="btn btn-xs btn-danger hidden"
-                          onclick="App.openIdeAtError(this.dataset.droneId, this.dataset.errorLine)">Open Error in IDE</button>
+                          onclick="App.openIdeAtError(this.dataset.droneId, this.dataset.errorLine)">Open error in IDE</button>
                 </div>
-                <div id="sim-drone-console" class="log-console" style="max-height:125px">
-                  <div class="text-muted-xs">No logs yet. Use drone.log(...) in Python.</div>
+                <div id="sim-drone-console" class="log-console log-console-md">
+                  <div class="text-muted-xs">No logs yet — call drone.log(...) in Python</div>
                 </div>
               </div>
             </div>
@@ -324,48 +380,59 @@ window.ViewsSim = {
       return `
         <div class="grid-2">
           <div class="panel stack">
-            <div class="panel-header"><span class="panel-title">Create Team</span></div>
-            <p class="text-secondary">Start a new team room with shared drones, scripts, and live simulation.</p>
-            <label class="field-label" for="new-team-name">Team Name</label>
-            <input id="new-team-name" class="input" placeholder="e.g. QuadControl" />
-            <button type="button" class="btn btn-primary" onclick="App.createTeam()">Create Team</button>
+            <div class="panel-header"><span class="panel-title">Create team</span></div>
+            <p class="text-secondary text-sm">Start a new team room with shared drones, scripts, and live simulation</p>
+            <div>
+              <label class="field-label field-label-inline" for="new-team-name">Team name</label>
+              <input id="new-team-name" class="input mt-1" placeholder="QuadControl" />
+            </div>
+            <button type="button" class="btn btn-primary" onclick="App.createTeam()">Create team</button>
           </div>
           <div class="panel stack">
-            <div class="panel-header"><span class="panel-title">Join Team</span></div>
-            <p class="text-secondary">Enter a 6-character invite code from a teammate.</p>
-            <label class="field-label" for="join-team-code">Invite Code</label>
-            <input id="join-team-code" class="input mono" placeholder="A1B2C3" />
-            <button type="button" class="btn btn-success" onclick="App.joinTeam()">Join Team</button>
+            <div class="panel-header"><span class="panel-title">Join team</span></div>
+            <p class="text-secondary text-sm">Enter a 6-character invite code from a teammate</p>
+            <div>
+              <label class="field-label field-label-inline" for="join-team-code">Invite code</label>
+              <input id="join-team-code" class="input mono mt-1" placeholder="A1B2C3" />
+            </div>
+            <button type="button" class="btn btn-secondary" onclick="App.joinTeam()">Join team</button>
           </div>
         </div>
       `;
     }
 
-    const maxDrones = (app.competition && app.competition.max_drones_per_team) || 3;
+    const maxDrones = app.getMaxDrones();
+    const atCap = drones.length >= maxDrones;
+
     return `
       <div class="stack">
-        <div class="grid-2">
+        <div class="grid-team">
           <div class="panel stack">
             <div class="panel-header">
-              <span class="panel-title">Team — ${app.esc(team.name)}</span>
-              <button type="button" class="btn btn-sm btn-danger" onclick="App.leaveTeam()">Leave Team</button>
+              <span class="panel-title">Team · ${app.esc(team.name)}</span>
+              <button type="button" class="btn btn-sm btn-danger" onclick="App.leaveTeam()">Leave team</button>
             </div>
             <div class="invite-box">
-              <div>
-                <div class="kpi-label">Invite Code</div>
-                <div class="mono invite-code">${app.esc(team.invite_code)}</div>
-              </div>
-              <div class="row">
-                <button type="button" class="btn btn-sm btn-outline" data-copy-code="${app.esc(team.invite_code)}">Copy Code</button>
-                <button type="button" class="btn btn-sm btn-primary" data-copy-invite-link="${app.esc(team.invite_code)}">Copy Invite Link</button>
+              <div class="row-between">
+                <div>
+                  <div class="kpi-label">Invite code</div>
+                  <div class="mono invite-code">${app.esc(team.invite_code)}</div>
+                </div>
+                <div class="row">
+                  <button type="button" class="btn btn-sm btn-outline" data-copy-code="${app.esc(team.invite_code)}">Copy code</button>
+                  <button type="button" class="btn btn-sm btn-primary" data-copy-invite-link="${app.esc(team.invite_code)}">Copy link</button>
+                </div>
               </div>
             </div>
-            <div class="kpi-label">Members (${team.members.length})</div>
+            <div class="row-between">
+              <span class="kpi-label">Members</span>
+              <span class="meta-text">${app.plural(team.members.length, "member")}</span>
+            </div>
             <div class="stack-xs">
               ${team.members.map((m) => `
                 <div class="list-row">
-                  <strong>${app.esc(m.username)}</strong>
-                  <span class="pill pill-muted">${app.esc(m.role)}</span>
+                  <span>${app.esc(m.username)}</span>
+                  <span class="meta-text">${app.esc(app.formatStatus(m.role))}</span>
                 </div>
               `).join("")}
             </div>
@@ -373,33 +440,42 @@ window.ViewsSim = {
 
           <div class="panel stack">
             <div class="panel-header">
-              <span class="panel-title">Drone Fleet (${drones.length} / ${maxDrones})</span>
-              <button type="button" class="btn btn-sm btn-primary" ${drones.length >= maxDrones ? "disabled" : ""} onclick="App.addTeamDrone()">+ Add Drone</button>
+              <div class="row">
+                <span class="panel-title">Drone fleet</span>
+                <span class="meta-text">${drones.length} / ${maxDrones}</span>
+              </div>
+              <button type="button" class="btn btn-sm btn-primary" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
             </div>
             <p class="text-secondary text-sm">
-              New drones automatically inherit the active track's starter autonomy script and a distinct non-target canopy color.
+              New drones inherit the active track starter script and a distinct canopy color
             </p>
-            <div class="stack-sm">
+            <div class="stack-xs">
               ${drones.map((d) => {
                 const codeStr = String(d.code || "");
                 const firstLine = (codeStr.split("\n").find((l) => l.trim()) || "").replace(/^["']+|["']+$/g, "").slice(0, 64);
                 const lineCount = codeStr.split("\n").length;
                 const valid = d.validation && d.validation.valid;
+                const frameName = app.getCatalogItemName("frames", d.config.frame_id);
+                const motorName = app.getCatalogItemName("motors", d.config.motor_id);
+                const sensorCount = (d.config.sensors || []).length;
                 return `
                   <div class="list-row">
-                    <div class="row" style="min-width:0">
-                      <span class="drone-swatch" style="background:${app.esc(d.config.color_hex || "#3b82f6")}"></span>
-                      <div class="min-w-0">
-                        <div><strong>${app.esc(d.config.name)}</strong> <span class="mono text-muted-xs">(${app.esc(d.drone_id)})</span></div>
-                        <div class="mono text-muted-xs">${app.esc(d.config.frame_id)} · ${app.esc(d.config.motor_id)} · ${(d.config.sensors || []).length} sensors${d.config.gripper_id ? " · GRIPPER" : ""}</div>
-                        <div class="mono text-muted-xs truncate" title="${app.esc(firstLine)}">Script (${lineCount}L): ${app.esc(firstLine || "empty")}</div>
+                    <div class="fleet-row-main">
+                      <span class="drone-swatch" style="background:${app.esc(d.config.color_hex || "#38bdf8")}"></span>
+                      <div class="min-w-0 flex-1">
+                        <div class="truncate"><strong>${app.esc(d.config.name)}</strong></div>
+                        <div class="text-muted-sm truncate">${app.esc(frameName)} · ${app.esc(motorName)} · ${app.plural(sensorCount, "sensor")}${d.config.gripper_id ? " · Gripper" : ""}</div>
+                        <div class="meta-text truncate" title="${app.esc(firstLine)}">${app.plural(lineCount, "line")} · ${app.esc(firstLine || "Empty script")}</div>
                       </div>
                     </div>
-                    <div class="row">
-                      <span class="pill ${valid ? "pill-green" : "pill-red"}">${valid ? "VALID" : "INVALID"}</span>
+                    <div class="fleet-row-actions">
+                      <span class="status-indicator">
+                        <span class="status-dot ${valid ? "dot-green" : "dot-red"}"></span>
+                        <span>${valid ? "Valid" : "Invalid"}</span>
+                      </span>
                       <button type="button" class="btn btn-xs btn-outline" data-team-edit="${app.esc(d.drone_id)}">Builder</button>
                       <button type="button" class="btn btn-xs btn-outline" data-team-code="${app.esc(d.drone_id)}">Code</button>
-                      ${drones.length > 1 ? `<button type="button" class="btn btn-xs btn-danger" aria-label="Remove ${app.esc(d.config.name)}" title="Remove drone" data-team-delete="${app.esc(d.drone_id)}">&times;</button>` : ""}
+                      ${drones.length > 1 ? `<button type="button" class="fleet-card-remove" aria-label="Remove ${app.esc(d.config.name)}" title="Remove drone" data-team-delete="${app.esc(d.drone_id)}">&times;</button>` : ""}
                     </div>
                   </div>
                 `;

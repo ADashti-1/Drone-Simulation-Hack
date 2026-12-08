@@ -116,8 +116,8 @@ window.IdeWorkspace = (function () {
   const CODE_SNIPPETS = [
     {
       id: "stabilize",
-      title: "Hover & Attitude Control",
-      desc: "Safe takeoff & hover using onboard IMU + baro/ultrasonic stabilizer.",
+      title: "Hover & attitude control",
+      desc: "Safe takeoff and hover using onboard IMU and baro/ultrasonic stabilizer",
       code:
 `obs = drone.get_observation()
 cmds = drone.stabilize_motors(
@@ -131,8 +131,8 @@ drone.set_motor_commands(*cmds)
     },
     {
       id: "lidar_sector",
-      title: "360° LiDAR Sector Clearance",
-      desc: "Compute front/left/right minimum clearance from planar LiDAR.",
+      title: "360° LiDAR sector clearance",
+      desc: "Compute front, left, and right minimum clearance from planar LiDAR",
       code:
 `if obs.lidar is not None:
     a, r = obs.lidar.angles, obs.lidar.ranges
@@ -146,8 +146,8 @@ drone.set_motor_commands(*cmds)
     },
     {
       id: "hsv_detect",
-      title: "HSV Target Centroid (OpenCV)",
-      desc: "Find largest connected orange hoop component in RGB camera.",
+      title: "HSV target centroid (OpenCV)",
+      desc: "Find largest connected orange hoop component in RGB camera",
       code:
 `if obs.camera is not None:
     hsv = cv2.cvtColor(obs.camera, cv2.COLOR_RGB2HSV)
@@ -162,8 +162,8 @@ drone.set_motor_commands(*cmds)
     },
     {
       id: "gripper_grasp",
-      title: "Gripper Tactile Check",
-      desc: "Close servo gripper and verify contact feedback.",
+      title: "Gripper tactile check",
+      desc: "Close servo gripper and verify contact feedback",
       code:
 `if obs.gripper is not None:
     if obs.gripper.object_grasped_sensor:
@@ -175,8 +175,8 @@ drone.set_motor_commands(*cmds)
     },
     {
       id: "altitude_fuse",
-      title: "Altitude Read (Ultra + Baro)",
-      desc: "Prefer bottom ultrasonic when in range, fallback to barometer.",
+      title: "Altitude read (ultra + baro)",
+      desc: "Prefer bottom ultrasonic when in range and fall back to barometer",
       code:
 `alt = (
     obs.ultrasonic.distance_m
@@ -572,13 +572,13 @@ drone.set_motor_commands(*cmds)
     _updateStatusBar() {
       const badge = document.getElementById("ide-dirty-badge");
       if (badge) {
-        badge.textContent = this.dirty ? "UNSAVED DRAFT" : "SAVED";
-        badge.className = `pill ${this.dirty ? "pill-amber" : "pill-green"}`;
+        badge.className = "status-indicator";
+        badge.innerHTML = `<span class="status-dot ${this.dirty ? "dot-amber" : "dot-green"}"></span><span>${this.dirty ? "Unsaved draft" : "Saved"}</span>`;
       }
       const lineCountEl = document.getElementById("ide-line-count");
       if (lineCountEl) {
         const lines = this.cm ? this.cm.lineCount() : this.getCode().split("\n").length;
-        lineCountEl.textContent = `${lines} lines`;
+        lineCountEl.textContent = this.app ? this.app.plural(lines, "line") : `${lines} lines`;
       }
       this._updateCursorPos();
     }
@@ -619,19 +619,20 @@ drone.set_motor_commands(*cmds)
       const badge = document.getElementById("ide-problems-count");
       if (badge) {
         badge.textContent = String(this.diagnostics.length);
-        badge.className = `pill ${this.diagnostics.length ? "pill-red" : "pill-green"}`;
+        badge.className = this.diagnostics.length ? "meta-text text-red" : "meta-text";
       }
       const banner = document.getElementById("ide-validation-summary");
       if (banner) {
         if (!this.validateRes) {
           banner.className = "ide-status-note";
-          banner.textContent = "Ctrl+S Save · Ctrl+Enter Save & Run · Ctrl+Space Autocomplete";
+          banner.innerHTML = `<kbd>Ctrl+S</kbd> Save <kbd>Ctrl+Enter</kbd> Run <kbd>Ctrl+Space</kbd> Complete`;
         } else if (this.validateRes.valid) {
           banner.className = "ide-status-note ide-status-ok";
           banner.textContent = "Sandbox check passed";
         } else {
           banner.className = "ide-status-note ide-status-err";
-          banner.textContent = `${this.diagnostics.length} issue(s) found — click in Console to jump`;
+          const countTxt = this.app ? this.app.plural(this.diagnostics.length, "issue") : `${this.diagnostics.length} issues`;
+          banner.textContent = `${countTxt} found — click in Console to jump`;
         }
       }
     }
@@ -666,12 +667,15 @@ drone.set_motor_commands(*cmds)
 
       if (this.consoleTab === "problems") {
         if (!this.diagnostics.length) {
-          body.innerHTML = `<div class="ide-console-empty">No syntax, sandbox, or runtime issues detected for <code>${esc(this.activeDroneId)}</code>.</div>`;
+          body.innerHTML = `<div class="ide-console-empty">No syntax, sandbox, or runtime issues detected for <code>${esc(this.activeDroneId)}</code></div>`;
           return;
         }
         body.innerHTML = this.diagnostics.map((d, idx) => `
           <button type="button" class="ide-diag-row" data-diag-idx="${idx}">
-            <span class="pill ${d.source === "runtime" ? "pill-amber" : "pill-red"}">${d.source.toUpperCase()}</span>
+            <span class="status-indicator">
+              <span class="status-dot ${d.source === "runtime" ? "dot-amber" : "dot-red"}"></span>
+              <span>${esc(this.app.formatStatus(d.source))}</span>
+            </span>
             <span class="mono ide-diag-loc">${d.line ? `Ln ${d.line}${d.col ? `:${d.col}` : ""}` : "Global"}</span>
             <span class="ide-diag-msg">${esc(d.message)}</span>
           </button>
@@ -689,12 +693,12 @@ drone.set_motor_commands(*cmds)
         const telDrones = (this.app.simTelemetry && this.app.simTelemetry.drones) || {};
         const dTel = telDrones[this.activeDroneId];
         if (!dTel) {
-          body.innerHTML = `<div class="ide-console-empty">Run a simulation in Simulation Lab (or press Ctrl+Enter) to view live <code>drone.log(...)</code> output and tracebacks here.</div>`;
+          body.innerHTML = `<div class="ide-console-empty">Run a simulation in Simulation Lab or press <kbd>Ctrl+Enter</kbd> to view live <code>drone.log(...)</code> output and tracebacks</div>`;
           return;
         }
         const parts = [];
         if (dTel.last_error) {
-          parts.push(`<div class="ide-log-err"><strong>Runtime Error:</strong> ${esc(dTel.last_error)}</div>`);
+          parts.push(`<div class="ide-log-err"><strong>Runtime error:</strong> ${esc(dTel.last_error)}</div>`);
         }
         if (dTel.traceback) {
           parts.push(`<pre class="ide-log-tb">${esc(dTel.traceback)}</pre>`);
@@ -703,7 +707,7 @@ drone.set_motor_commands(*cmds)
         if (logs.length) {
           parts.push(logs.map((l) => `<div class="ide-log-line">&rsaquo; ${esc(l)}</div>`).join(""));
         } else if (!dTel.last_error) {
-          parts.push(`<div class="ide-console-empty">No log messages emitted yet. Call <code>drone.log("...")</code> inside <code>step(drone)</code>.</div>`);
+          parts.push(`<div class="ide-console-empty">No log messages emitted yet — call <code>drone.log("...")</code> inside <code>step(drone)</code></div>`);
         }
         body.innerHTML = parts.join("");
         return;
@@ -841,17 +845,65 @@ drone.set_motor_commands(*cmds)
       }
     }
 
+    syncDronePicker(switchIfMissing = false) {
+      if (!this.app) return;
+      const drones = this.app.teamDrones || [];
+      const maxDrones = this.app.getMaxDrones();
+      const atCap = drones.length >= maxDrones;
+      const esc = this.app.esc;
+
+      const currentExists = drones.some((d) => d.drone_id === this.activeDroneId);
+      if (!currentExists && switchIfMissing && drones.length) {
+        this.selectDrone(drones[0].drone_id);
+      }
+
+      const picker = document.getElementById("ide-drone-picker");
+      if (picker) {
+        picker.innerHTML = drones
+          .map((d) => `<option value="${esc(d.drone_id)}" ${d.drone_id === this.activeDroneId ? "selected" : ""}>${esc(d.config.name)}</option>`)
+          .join("");
+      }
+
+      const countEl = document.getElementById("ide-fleet-count");
+      if (countEl) {
+        countEl.textContent = `${drones.length} / ${maxDrones}`;
+      }
+
+      const addBtn = document.getElementById("ide-add-drone-btn");
+      if (addBtn) {
+        addBtn.disabled = atCap;
+        addBtn.title = atCap
+          ? `Fleet limit reached (${this.app.plural(maxDrones, "drone")})`
+          : "Add a drone to your team fleet";
+      }
+
+      const applyAllBtn = document.getElementById("ide-apply-all-btn");
+      if (applyAllBtn) {
+        applyAllBtn.classList.toggle("hidden", drones.length < 2);
+        applyAllBtn.textContent = `Apply to all (${drones.length})`;
+      }
+
+      const activeDrone = drones.find((d) => d.drone_id === this.activeDroneId);
+      if (activeDrone) {
+        this._refreshDroneContextHeader(activeDrone);
+      }
+    }
+
     _refreshDroneContextHeader(drone) {
       const fn = document.getElementById("ide-filename");
       if (fn) fn.textContent = `autonomy_${drone.drone_id}.py`;
+      const sensorCount = document.getElementById("ide-sensor-count");
+      if (sensorCount) {
+        sensorCount.textContent = String((drone.config.sensors || []).length + 1);
+      }
       const sensorList = document.getElementById("ide-sensor-list");
       if (sensorList && this.app) {
         const esc = this.app.esc;
         const sensors = drone.config.sensors || [];
         sensorList.innerHTML = `
-          <div class="sensor-chip"><span>IMU</span><span class="mono text-muted-xs">onboard accel + gyro</span></div>
-          ${sensors.map((s) => `<div class="sensor-chip"><span>${esc(s.sensor_id)}</span><span class="mono text-muted-xs">@ ${esc(s.mount_name)}</span></div>`).join("")}
-          ${drone.config.gripper_id ? `<div class="sensor-chip sensor-chip-amber"><span>Gripper</span><span class="mono text-muted-xs">${esc(drone.config.gripper_id)}</span></div>` : ""}
+          <div class="sensor-chip"><span>IMU</span><span class="meta-text">onboard accel + gyro</span></div>
+          ${sensors.map((s) => `<div class="sensor-chip"><span>${esc(this.app.getCatalogItemName("sensors", s.sensor_id))}</span><span class="meta-text">@ ${esc(s.mount_name)}</span></div>`).join("")}
+          ${drone.config.gripper_id ? `<div class="sensor-chip sensor-chip-amber"><span>Gripper</span><span class="meta-text">${esc(this.app.getCatalogItemName("grippers", drone.config.gripper_id))}</span></div>` : ""}
         `;
       }
     }
@@ -919,7 +971,7 @@ drone.set_motor_commands(*cmds)
         this.syncDiagnosticsFromState();
         if (!res.valid) {
           this.setConsoleTab("problems");
-          this.app.toast(`Validation found ${this.diagnostics.length} issue(s)`, "error");
+          this.app.toast(`Validation found ${this.app.plural(this.diagnostics.length, "issue")}`, "error");
         } else {
           this.app.toast("Sandbox validation passed", "success");
         }
@@ -994,10 +1046,10 @@ drone.set_motor_commands(*cmds)
           this.app.toast("Saved with sandbox violations — fix errors before starting", "error");
           return false;
         }
-        const restartNote = res.needs_restart ? " (restart running sim to apply)" : "";
+        const restartNote = res.needs_restart ? " — reset running sim to apply" : "";
         this.app.toast(
           applyToAll
-            ? `Saved script to all ${drones.length} team drone(s)${restartNote}`
+            ? `Saved script to all ${this.app.plural(drones.length, "drone")}${restartNote}`
             : `Saved script for ${found.config.name}${restartNote}`,
           "success"
         );

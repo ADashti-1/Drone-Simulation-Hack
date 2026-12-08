@@ -38,6 +38,14 @@ By default the server listens on `http://127.0.0.1:8080` and stores state in `da
 - **Default host admin account:** username `host` (set a custom password via `--host-password` or `DRONESIM_HOST_PASSWORD`; the built-in local dev default is `host123`).
 - **Participants:** register in the UI, create a team (or join via invite code), configure one or more drones, write autonomy code in the Python IDE, and run simulations in Simulation Lab.
 
+### Multi-Drone Fleet Workflow
+
+Teams can run between 1 and `max_drones_per_team` drones concurrently in their private Simulation Lab and in the Final Arena:
+
+- **Adding and removing drones:** Add or remove drones directly from Simulation Lab, Drone Builder, Dashboard, Python IDE, or Team Room. Each new drone defaults to the active track's starter autonomy script.
+- **Immediate pad spawn vs. active runs:** When the room is idle, stopped, completed, or in an error state, adding or removing a drone rebuilds the physics world and streams an updated frame to connected browsers immediately. When a simulation is running or paused, the active run continues uninterrupted and Simulation Lab shows a `Reset & spawn fleet` action to apply the updated fleet on demand.
+- **Script synchronization:** Use `Apply script to all` in Simulation Lab or Python IDE (or `apply_to_all: true` on `POST /api/team/drones`) to update the autonomy script across every drone in the team fleet atomically.
+
 ---
 
 ## Web & Remote Deployment

@@ -1,4 +1,4 @@
-/* Real-time 360-degree Planar LiDAR Polar Visualizer (HiDPI) */
+/* Real-time 360-degree Planar LiDAR Polar Visualizer (Graphite Palette, HiDPI) */
 window.LidarRenderer = {
   draw(canvas, lidarData, meta = {}) {
     if (!canvas) return;
@@ -19,24 +19,24 @@ window.LidarRenderer = {
 
     const cx = W * 0.5;
     const cy = H * 0.5;
-    const maxPx = Math.min(W, H) * 0.43;
+    const maxPx = Math.min(W, H) * 0.42;
 
-    ctx.fillStyle = "#080b10";
+    ctx.fillStyle = "#0f0f10";
     ctx.fillRect(0, 0, W, H);
 
     const maxR = (lidarData && lidarData.max_range_m) ? lidarData.max_range_m : 12.0;
 
-    // Range rings
-    ctx.strokeStyle = "rgba(148,163,184,0.16)";
+    // Range rings (Graphite hairline)
+    ctx.strokeStyle = "rgba(237,237,237,0.08)";
     ctx.lineWidth = 1;
-    ctx.font = "10px monospace";
-    ctx.fillStyle = "#7c8ba1";
+    ctx.font = "12px monospace";
+    ctx.fillStyle = "#85858b";
     for (let ring = 1; ring <= 4; ring++) {
       const rPx = (ring / 4) * maxPx;
       ctx.beginPath();
       ctx.arc(cx, cy, rPx, 0, Math.PI * 2);
       ctx.stroke();
-      ctx.fillText(`${((ring / 4) * maxR).toFixed(1)}m`, cx + rPx - 24, cy - 4);
+      ctx.fillText(`${((ring / 4) * maxR).toFixed(1)} m`, cx + rPx - 32, cy - 6);
     }
 
     // Crosshairs (+X forward is UP)
@@ -45,13 +45,13 @@ window.LidarRenderer = {
     ctx.moveTo(cx, cy - maxPx); ctx.lineTo(cx, cy + maxPx);
     ctx.stroke();
 
-    ctx.fillStyle = "#22c55e";
-    ctx.fillText("FWD (+X)", cx - 24, cy - maxPx - 6);
+    ctx.fillStyle = "#4cc38a";
+    ctx.fillText("Forward +X", cx - 36, cy - maxPx - 8);
 
     if (!lidarData || !lidarData.ranges_m || !lidarData.ranges_m.length) {
-      ctx.fillStyle = "#94a3b8";
+      ctx.fillStyle = "#a1a1a6";
       ctx.font = "12px monospace";
-      const msg = "No 360° LiDAR installed or awaiting scan...";
+      const msg = "No 360° LiDAR installed or awaiting scan";
       ctx.fillText(msg, cx - ctx.measureText(msg).width * 0.5, cy + 4);
       return;
     }
@@ -77,23 +77,23 @@ window.LidarRenderer = {
     ctx.closePath();
     ctx.fillStyle = "rgba(56,189,248,0.08)";
     ctx.fill();
-    ctx.strokeStyle = "rgba(56,189,248,0.45)";
+    ctx.strokeStyle = "rgba(56,189,248,0.42)";
     ctx.lineWidth = 1;
     ctx.stroke();
 
-    // Laser return points
+    // Laser return points (toned semantic colors)
     for (let i = 0; i < count; i++) {
       const r = ranges[i];
       if (r >= maxR - 0.05) continue;
       const a = angles.length === count ? angles[i] : i * step;
       const px = cx - (r / maxR) * maxPx * Math.sin(a);
       const py = cy - (r / maxR) * maxPx * Math.cos(a);
-      ctx.fillStyle = r < 1.2 ? "#ef4444" : (r < 2.5 ? "#f59e0b" : "#38bdf8");
+      ctx.fillStyle = r < 1.2 ? "#e5484d" : (r < 2.5 ? "#e5a93c" : "#38bdf8");
       ctx.fillRect(px - 2, py - 2, 4, 4);
     }
 
     // Center drone marker
-    ctx.fillStyle = "#22c55e";
+    ctx.fillStyle = "#4cc38a";
     ctx.beginPath();
     ctx.moveTo(cx, cy - 8);
     ctx.lineTo(cx - 5, cy + 6);
@@ -101,10 +101,10 @@ window.LidarRenderer = {
     ctx.closePath();
     ctx.fill();
 
-    // Bottom corner readout
-    ctx.fillStyle = "#94a3b8";
-    ctx.font = "11px monospace";
-    const label = `${meta.droneName ? meta.droneName + " · " : ""}MIN ${minRange.toFixed(2)}m · MAX ${maxR.toFixed(1)}m (${count} rays)`;
+    // Bottom corner readout (sentence case, 12px mono)
+    ctx.fillStyle = "#a1a1a6";
+    ctx.font = "12px monospace";
+    const label = `${meta.droneName ? meta.droneName + " · " : ""}Min ${minRange.toFixed(2)} m · Max ${maxR.toFixed(1)} m (${count} rays)`;
     ctx.fillText(label, 12, H - 12);
   },
 };

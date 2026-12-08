@@ -951,7 +951,12 @@ drone.set_motor_commands(*cmds)
         });
 
         // Pre-merge backend compatibility: if applyToAll requested and backend didn't acknowledge bulk apply
-        if (applyToAll && drones.length > 1 && !res.applied_to_all && !(res.applied_count > 1)) {
+        const serverBulkApplied = Boolean(
+          res.applied_to_all ||
+          res.applied_count > 1 ||
+          (Array.isArray(res.updated_drones) && res.updated_drones.length > 1)
+        );
+        if (applyToAll && drones.length > 1 && !serverBulkApplied) {
           for (const d of drones) {
             if (d.drone_id === found.drone_id) continue;
             await this.app.api("api/team/drones", {

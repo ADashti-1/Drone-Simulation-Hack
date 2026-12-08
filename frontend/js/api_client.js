@@ -334,9 +334,13 @@ window.ApiClient = (function () {
         }
         if (msg.type === "error") {
           const errMsg = msg.error || msg.message || "Simulation stream error";
-          if (msg.code === 401 || /auth|token/i.test(errMsg)) {
+          const isAuthErr = msg.code === 401 || msg.code === "unauthorized" || /auth|token/i.test(errMsg);
+          if (isAuthErr) {
             this._wsIntentionalClose = true;
             this._setWsState("error", errMsg);
+            if (typeof this.onUnauthorized === "function") {
+              this.onUnauthorized(new Error(errMsg));
+            }
           }
           if (typeof this._wsListeners.onError === "function") {
             this._wsListeners.onError(errMsg, msg);
@@ -360,10 +364,13 @@ window.ApiClient = (function () {
         }
 
         // Fatal application close codes (unauthorized / forbidden / room missing)
-        if (ev.code === 4001 || ev.code === 4003 || ev.code === 4004) {
-          const reason = ev.reason || (ev.code === 4004 ? "Room is not active" : "Stream access denied");
+        const isUnauth = ev.code === 4401 || ev.code === 4001;
+        const isForbidden = ev.code === 4403 || ev.code === 4003;
+        const isMissing = ev.code === 4404 || ev.code === 4004;
+        if (isUnauth || isForbidden || isMissing) {
+          const reason = ev.reason || (isMissing ? "Room is not active" : "Stream access denied");
           this._setWsState("error", reason);
-          if (ev.code === 4001 && typeof this.onUnauthorized === "function") {
+          if (isUnauth && typeof this.onUnauthorized === "function") {
             this.onUnauthorized(new Error(reason));
           }
           if (typeof this._wsListeners.onError === "function") {

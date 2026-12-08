@@ -172,6 +172,129 @@ class TestPhase5Tracks(unittest.TestCase):
         finally:
             sess.close()
 
+    def test_multi_drone_final_arena_independent_scoring_and_camera_contracts(self):
+        """Multi-team Final Arena tracks per-team hoop scores independently and supports per-client camera overrides."""
+        with open(os.path.join(ROOT_DIR, "examples", "04_track_a_autonomous_hoops.py"), "r", encoding="utf-8") as f:
+            code = f.read()
+
+        d_a = create_default_track_a_drone("teamA__drone_1", "[A] Vortex-5")
+        d_b = create_default_track_a_drone("teamB__drone_1", "[B] Vortex-5")
+        settings = CompetitionSettings(track="track_a", duration_s=20.0, num_hoops=4, seed=42)
+        sess = SimulationSession(
+            session_id="final_arena",
+            team_id="multi_team",
+            drone_configs=[d_a, d_b],
+            drone_scripts={"teamA__drone_1": code, "teamB__drone_1": code},
+            settings=settings,
+            is_final_arena=True,
+            enable_camera_render=True,
+        )
+        try:
+            ok, msg = sess.start(run_autonomy=True)
+            self.assertTrue(ok, msg)
+
+            # Run 12s of simultaneous 2-team flight
+            for _ in range(300):
+                sess.step_physics(num_substeps=10)
+                if sess.status != "running":
+                    break
+
+            tel = sess.get_telemetry(include_privileged_host_info=False)
+            self.assertIn("per_team", tel["score"])
+            self.assertIn("per_drone", tel["score"])
+            self.assertIn("teamA", tel["score"]["per_team"])
+            self.assertIn("teamB", tel["score"]["per_team"])
+            self.assertEqual(tel["score"]["crashes"], 0)
+            total_team_hoops = (
+                tel["score"]["per_team"]["teamA"]["hoops_completed"]
+                + tel["score"]["per_team"]["teamB"]["hoops_completed"]
+            )
+            self.assertGreaterEqual(total_team_hoops, 1, f"Teams should score hoops: {tel['score']['per_team']}")
+
+            # Verify frozen telemetry drone status/error/score fields
+            for did in ("teamA__drone_1", "teamB__drone_1"):
+                d_info = tel["drones"][did]
+                self.assertIn(d_info["status"], ("running", "idle", "error", "timeout", "crashed"))
+                self.assertIn("error_line", d_info)
+                self.assertIn("traceback", d_info)
+                self.assertIn("score", d_info)
+                self.assertIn("color_hex", d_info)
+
+            # Verify render_view_jpeg_b64 per-client overrides do NOT mutate shared session camera state
+            orig_focus = sess.focus_drone_id
+            orig_az = sess.orbit_azimuth
+            orig_el = sess.orbit_elevation
+            orig_dist = sess.orbit_distance
+            frame_orbit = sess.render_view_jpeg_b64(
+                "third_person", 320, 200, focus_drone_id="teamB__drone_1", azimuth=210.0, elevation=-35.0, distance=6.0, jpeg_quality=70
+            )
+            frame_sec = sess.render_view_jpeg_b64("drone_fpv_secondary", 320, 200, focus_drone_id="teamB__drone_1")
+            self.assertIsNotNone(frame_orbit)
+            self.assertIsNotNone(frame_sec)
+            self.assertEqual(sess.focus_drone_id, orig_focus)
+            self.assertEqual(sess.orbit_azimuth, orig_az)
+            self.assertEqual(sess.orbit_elevation, orig_el)
+            self.assertEqual(sess.orbit_distance, orig_dist)
+        finally:
+            sess.close()
+
+    def test_multi_drone_track_b_no_peer_ramming_and_discovery(self):
+        """3 simultaneous Track B drones must disperse cleanly, discover objects, and avoid peer ramming."""
+        with open(os.path.join(ROOT_DIR, "examples", "06_track_b_autonomous_retrieval.py"), "r", encoding="utf-8") as f:
+            code_b = f.read()
+
+        drones = [create_default_track_b_drone(f"tb_{i+1}", f"Retriever-{i+1}") for i in range(3)]
+        settings = CompetitionSettings(track="track_b", duration_s=20.0, num_objects=6, seed=55)
+        sess = SimulationSession(
+            session_id="test_tb_multi",
+            team_id="team_b",
+            drone_configs=drones,
+            drone_scripts={d.drone_id: code_b for d in drones},
+            settings=settings,
+            enable_camera_render=True,
+        )
+        try:
+            ok, msg = sess.start(run_autonomy=True)
+            self.assertTrue(ok, msg)
+            for _ in range(250):  # 10s
+                sess.step_physics(num_substeps=10)
+            tel = sess.get_telemetry()
+            self.assertEqual(tel["score"]["crashes"], 0)
+            self.assertLessEqual(tel["score"]["collisions"], 2, f"Peer ramming regression! events={sess.scorer.state.events}")
+            self.assertGreaterEqual(tel["score"]["objects_discovered"], 1)
+            # Secondary downward camera view works on Track B drones
+            sec_b64 = sess.render_view_jpeg_b64("drone_fpv_secondary", 320, 200, focus_drone_id="tb_2")
+            self.assertIsNotNone(sec_b64)
+            self.assertGreater(len(sec_b64), 500)
+        finally:
+            sess.close()
+
+    def test_replay_seek_and_resume_restores_live_state(self):
+        """Seeking replay and resuming must restore live physics state rather than resuming from historical qpos."""
+        d1 = create_default_track_a_drone("d1")
+        sess = SimulationSession("s_rep", "t1", [d1], {}, CompetitionSettings(duration_s=10.0), enable_camera_render=False)
+        try:
+            ok, msg = sess.start(run_autonomy=False)
+            self.assertTrue(ok, msg)
+            sess.set_manual_commands("d1", (0.7, 0.7, 0.7, 0.7))
+            for _ in range(30):
+                sess.step_physics(num_substeps=10)
+            live_z = float(sess.world.data.xpos[sess.world.drones["d1"].body_id][2])
+            self.assertGreater(live_z, 0.4)
+            self.assertGreater(len(sess.replay_frames), 5)
+
+            self.assertTrue(sess.seek_replay(0))
+            self.assertTrue(sess.replay_mode)
+            replay_z = float(sess.world.data.xpos[sess.world.drones["d1"].body_id][2])
+            self.assertLess(replay_z, live_z - 0.1)
+
+            sess.resume()
+            self.assertFalse(sess.replay_mode)
+            restored_z = float(sess.world.data.xpos[sess.world.drones["d1"].body_id][2])
+            self.assertAlmostEqual(restored_z, live_z, places=3)
+        finally:
+            sess.close()
+
 
 if __name__ == "__main__":
     unittest.main()

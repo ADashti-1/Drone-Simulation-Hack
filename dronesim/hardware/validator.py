@@ -110,7 +110,8 @@ def compute_motor_prop_max_thrust(
     # V = V_bemf + I * R_m => I = (V - n*60/KV) / R_m
     # Kt = 60 / (2*pi*KV) in N*m/A (SI exact relation)
     kt = 60.0 / (2.0 * math.pi * motor.kv)
-    r_eff = motor.resistance_ohm + bat.internal_resistance_ohm * 4.0 * 0.25
+    # 4 motors share the battery pack internal resistance in parallel (V_sag = 4 * I_motor * R_bat)
+    r_eff = motor.resistance_ohm + bat.internal_resistance_ohm * 4.0
 
     # Solve k_q * n^2 = kt * (v_nom - 60*n/kv) / r_eff  (quadratic in n)
     a = k_q
@@ -133,6 +134,45 @@ def compute_motor_prop_max_thrust(
     # Clamp to reasonable physical envelope relative to motor rated thrust
     thrust_n = min(thrust_n, motor.max_thrust_n * 1.35)
     return float(thrust_n), float(loaded_rpm), float(current_a)
+
+
+def compute_control_authority(config: DroneConfig, specs: DronePhysicsSpecs) -> Dict[str, float]:
+    """Compute linearized hover angular control authority (rad/s^2 per unit command)
+    and effective motor time constant for physics-normalized attitude/rate PID scaling.
+    """
+    frame = FRAMES[config.frame_id]
+    motor = MOTORS[config.motor_id]
+    prop = PROPELLERS[config.propeller_id]
+
+    d_xy = frame.arm_length_m / math.sqrt(2.0)
+    u_hov = max(0.15, min(0.95, specs.hover_throttle_fraction))
+    t_max_1 = max(0.1, specs.max_thrust_per_motor_n)
+    ixx, iyy, izz = specs.inertia_diag_kg_m2
+
+    # dT/du = 2 * T_max * u_hov per motor; 4 motors contribute differential torque on roll/pitch
+    tau_rp_slope = 8.0 * d_xy * t_max_1 * u_hov
+    roll_auth = tau_rp_slope / max(ixx, 1e-4)
+    pitch_auth = tau_rp_slope / max(iyy, 1e-4)
+
+    # Yaw reaction torque slope from drag/thrust ratio k_q / k_t
+    _, max_rpm_nom, _ = compute_motor_prop_max_thrust(config.motor_id, config.propeller_id, config.battery_id)
+    n_max = max(max_rpm_nom / 60.0, 1.0)
+    k_t = t_max_1 / (n_max ** 2)
+    d = prop.diameter_m
+    pitch_factor = max(0.6, prop.pitch_inch / max(prop.diameter_inch, 1.0))
+    k_q = AIR_DENSITY * prop.cq * (d ** 5) * (0.65 + 0.7 * pitch_factor)
+    tau_yaw_slope = 8.0 * (k_q / max(k_t, 1e-9)) * t_max_1 * u_hov
+    yaw_auth = tau_yaw_slope / max(izz, 2e-4)
+
+    inertia_scale = max(0.7, min(1.8, (prop.inertia_kg_m2 / 8.0e-6) ** 0.25))
+    motor_tau = motor.time_constant_s * inertia_scale
+
+    return {
+        "roll_authority_rad_s2": round(roll_auth, 2),
+        "pitch_authority_rad_s2": round(pitch_auth, 2),
+        "yaw_authority_rad_s2": round(yaw_auth, 2),
+        "motor_time_constant_s": round(motor_tau, 4),
+    }
 
 
 def validate_drone_config(
@@ -546,7 +586,6 @@ def validate_drone_config(
     # -----------------------------------------------------------------------
     # WIRING GRAPH VALIDATION
     # -----------------------------------------------------------------------
-    wiring_pairs = {(w.source, w.target, w.target_port) for w in config.wiring}
     wiring_src_dst = {(w.source, w.target) for w in config.wiring}
     used_fc_ports: Dict[str, List[str]] = {}
     for w in config.wiring:

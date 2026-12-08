@@ -148,43 +148,72 @@ def generate_retrieval_objects(
             mode = rng.choice(modes)
 
         ox, oy, oz = 0.0, 0.0, sz * 0.5 + 0.004
+        clutter_obs = [ob for ob in lab.obstacles if ob.kind == "clutter"]
+        placed_on_surface = False
 
         if config.grouped_cluster and cluster_anchor is not None and i < 3:
             ox = cluster_anchor[0] + rng.uniform(-0.32, 0.32)
             oy = cluster_anchor[1] + rng.uniform(-0.32, 0.32)
             oz = cluster_anchor[2]
             mode = "floor"
+            placed_on_surface = True
         elif mode == "table" and table_surfaces:
-            surf = rng.choice(table_surfaces)
-            ox = surf.cx + rng.uniform(-max(0.05, surf.hx * 0.55), max(0.05, surf.hx * 0.55))
-            oy = surf.cy + rng.uniform(-max(0.05, surf.hy * 0.45), max(0.05, surf.hy * 0.45))
-            oz = surf.cz + sz * 0.5 + 0.006
+            for _ in range(25):
+                surf = rng.choice(table_surfaces)
+                cx = surf.cx + rng.uniform(-max(0.05, surf.hx * 0.55), max(0.05, surf.hx * 0.55))
+                cy = surf.cy + rng.uniform(-max(0.05, surf.hy * 0.45), max(0.05, surf.hy * 0.45))
+                cz = surf.cz + sz * 0.5 + 0.006
+                if any(ob.intersects_sphere(cx, cy, cz, max(sx, sy) * 0.8 + 0.06) for ob in clutter_obs):
+                    continue
+                if any(math.dist((cx, cy, cz), o.spawn_pos) < 0.25 for o in objects):
+                    continue
+                ox, oy, oz = cx, cy, cz
+                placed_on_surface = True
+                break
         elif mode == "shelf" and shelf_surfaces:
-            surf = rng.choice(shelf_surfaces)
-            ox = surf.cx + rng.uniform(-max(0.03, surf.hx * 0.4), max(0.03, surf.hx * 0.4))
-            oy = surf.cy + rng.uniform(-max(0.05, surf.hy * 0.5), max(0.05, surf.hy * 0.5))
-            oz = surf.cz + sz * 0.5 + 0.006
+            for _ in range(25):
+                surf = rng.choice(shelf_surfaces)
+                cx = surf.cx + rng.uniform(-max(0.03, surf.hx * 0.4), max(0.03, surf.hx * 0.4))
+                cy = surf.cy + rng.uniform(-max(0.05, surf.hy * 0.5), max(0.05, surf.hy * 0.5))
+                cz = surf.cz + sz * 0.5 + 0.006
+                if any(ob.intersects_sphere(cx, cy, cz, max(sx, sy) * 0.8 + 0.05) for ob in clutter_obs):
+                    continue
+                if any(math.dist((cx, cy, cz), o.spawn_pos) < 0.22 for o in objects):
+                    continue
+                ox, oy, oz = cx, cy, cz
+                placed_on_surface = True
+                break
         elif mode == "under_table" and lab.under_table_spots:
             ux, uy, _ = rng.choice(lab.under_table_spots)
             ox, oy, oz = ux, uy, sz * 0.5 + 0.004
-        else:
+            placed_on_surface = True
+
+        if not placed_on_surface:
             mode = "floor"
-            for attempt in range(80):
-                if i == 0 and attempt < 40:
-                    # First floor object placed visibly ahead of spawnpad
-                    cx = lab.spawn_zone_center[0] + rng.uniform(1.8, 3.4)
+            placed_floor = False
+            for attempt in range(90):
+                if i == 0 and attempt < 45:
+                    # First floor object placed visibly ahead of multi-drone spawnpad
+                    cx = lab.spawn_zone_center[0] + rng.uniform(2.0, 3.6)
                     cy = lab.spawn_zone_center[1] + rng.uniform(-1.2, 1.2)
                 else:
-                    cx = rng.uniform(min_x + 1.8, max_x - 1.8)
+                    cx = rng.uniform(min_x + 2.0, max_x - 1.8)
                     cy = rng.uniform(min_y + 1.6, max_y - 1.6)
+                if cx < lab.spawn_zone_center[0] + 1.5 and abs(cy - lab.spawn_zone_center[1]) < 2.5:
+                    continue
                 if any(ob.intersects_sphere(cx, cy, 0.25, 0.45) for ob in lab.obstacles):
                     continue
                 if any(math.hypot(cx - dz.center[0], cy - dz.center[1]) < dz.radius_m + 0.65 for dz in drop_zones):
                     continue
-                if any(math.hypot(cx - o.spawn_pos[0], cy - o.spawn_pos[1]) < 0.35 for o in objects):
+                if any(math.hypot(cx - o.spawn_pos[0], cy - o.spawn_pos[1]) < 0.38 for o in objects):
                     continue
                 ox, oy = cx, cy
+                placed_floor = True
                 break
+            if not placed_floor:
+                # Deterministic obstacle-clear fallback in front of launchpad
+                ox = min(max_x - 1.8, lab.spawn_zone_center[0] + 2.4 + 0.45 * (i % 4))
+                oy = max(min_y + 1.8, min(max_y - 1.8, (i - 2) * 0.65))
             oz = sz * 0.5 + 0.004
 
         if cluster_anchor is None and mode == "floor":

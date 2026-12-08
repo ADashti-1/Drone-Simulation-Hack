@@ -143,7 +143,7 @@ def _add_workbench(
         )
         lines.append(
             f'<geom name="lab_3dp_{idx}_spool" type="cylinder" pos="{px + 0.12:.3f} {py:.3f} {height + 0.56:.3f}" '
-            f'euler="0 90 0" size="0.08 0.03" rgba="0.95 0.45 0.08 1" contype="0" conaffinity="0"/>'
+            f'euler="0 90 0" size="0.08 0.03" rgba="0.30 0.38 0.46 1" contype="0" conaffinity="0"/>'
         )
         obstacles.append(BoxVolume(f"printer_{idx}", px, py, height + 0.30, 0.25, 0.25, 0.32, "clutter"))
     elif prop_choice == 2:
@@ -156,7 +156,7 @@ def _add_workbench(
         )
         lines.append(
             f'<geom name="lab_scope_{idx}_crt" type="box" pos="{ox:.3f} {oy - 0.112:.3f} {height + 0.13:.3f}" '
-            f'size="0.09 0.005 0.07" rgba="0.08 0.65 0.52 1" contype="0" conaffinity="0"/>'
+            f'size="0.09 0.005 0.07" rgba="0.18 0.34 0.32 1" contype="0" conaffinity="0"/>'
         )
         tx = cx + (hx * 0.42 if not yaw_90 else 0.0)
         ty = cy + (0.0 if not yaw_90 else hy * 0.42)
@@ -175,7 +175,7 @@ def _add_workbench(
         )
         lines.append(
             f'<geom name="lab_bin_{idx}_b" type="box" pos="{bx + 0.28:.3f} {by:.3f} {height + 0.07:.3f}" '
-            f'size="0.12 0.11 0.07" rgba="0.16 0.36 0.68 1"/>'
+            f'size="0.12 0.11 0.07" rgba="0.28 0.36 0.46 1"/>'
         )
         obstacles.append(BoxVolume(f"bins_{idx}", cx, cy, height + 0.11, hx, hy, 0.13, "clutter"))
 
@@ -223,6 +223,7 @@ def _add_shelving_unit(
                 f'<geom name="lab_shelf_{idx}_box_{t_idx}" type="box" '
                 f'pos="{bx:.3f} {by:.3f} {tz + 0.14:.3f}" size="0.16 0.14 0.12" material="{mat}"/>'
             )
+            obstacles.append(BoxVolume(f"shelf_{idx}_box_{t_idx}", bx, by, tz + 0.14, 0.18, 0.16, 0.13, "clutter"))
 
     obstacles.append(BoxVolume(f"shelf_{idx}", cx, cy, height * 0.5, hx + 0.05, hy + 0.05, height * 0.5, "furniture"))
 
@@ -274,7 +275,7 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
     <material name="mat_ceiling" rgba="0.14 0.15 0.18 1" roughness="0.9"/>
     <material name="mat_carbon" rgba="0.11 0.12 0.14 1" roughness="0.38" metallic="0.25"/>
     <material name="mat_rubber" rgba="0.07 0.07 0.08 1" roughness="0.95"/>
-    <material name="mat_grip_rubber" rgba="0.92 0.36 0.10 1" roughness="0.95"/>
+    <material name="mat_grip_rubber" rgba="0.18 0.19 0.21 1" roughness="0.95"/>
     <material name="mat_anodized" rgba="0.22 0.28 0.36 1" metallic="0.75" roughness="0.28"/>
     <material name="mat_dark_metal" rgba="0.15 0.17 0.20 1" metallic="0.65" roughness="0.38"/>
     <material name="mat_aluminum" rgba="0.72 0.75 0.79 1" metallic="0.82" roughness="0.28"/>
@@ -283,13 +284,13 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
     <material name="mat_bench_wood" texture="tex_wood" roughness="0.52"/>
     <material name="mat_screen" rgba="0.08 0.14 0.22 1" roughness="0.15" reflectance="0.25"/>
     <material name="mat_equipment" rgba="0.68 0.70 0.72 1" roughness="0.48" metallic="0.2"/>
-    <material name="mat_toolbox_red" rgba="0.76 0.14 0.14 1" roughness="0.35" metallic="0.45"/>
-    <material name="mat_cardboard" rgba="0.62 0.48 0.32 1" roughness="0.92"/>
-    <material name="mat_plastic_bin" rgba="0.16 0.40 0.65 1" roughness="0.45"/>
+    <material name="mat_toolbox_red" rgba="0.46 0.24 0.24 1" roughness="0.38" metallic="0.35"/>
+    <material name="mat_cardboard" rgba="0.56 0.46 0.35 1" roughness="0.92"/>
+    <material name="mat_plastic_bin" rgba="0.26 0.34 0.44 1" roughness="0.48"/>
     <material name="mat_chair_fabric" rgba="0.14 0.16 0.20 1" roughness="0.95"/>
     <material name="mat_cabinet" rgba="0.24 0.27 0.31 1" metallic="0.50" roughness="0.40"/>
     <material name="mat_cable" rgba="0.08 0.08 0.09 1" roughness="0.8"/>
-    <material name="mat_safety_yellow" rgba="0.92 0.74 0.10 1" roughness="0.5"/>
+    <material name="mat_safety_yellow" rgba="0.54 0.48 0.28 1" roughness="0.55"/>
     <material name="mat_led_strip" rgba="0.92 0.96 1.0 1" emission="0.85"/>
     """
 
@@ -327,16 +328,16 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
     lines.append(f'<geom name="lab_trim_s" type="box" pos="0 {-hy + 0.01:.2f} 0.95" size="{hx:.2f} 0.015 0.04" material="mat_wall_trim" contype="0" conaffinity="0"/>')
     lines.append(f'<geom name="lab_window_n" type="box" pos="0 {hy - 0.015:.2f} 2.35" size="{hx*0.48:.2f} 0.015 0.72" rgba="0.14 0.22 0.30 0.7" contype="0" conaffinity="0"/>')
 
-    # Launchpad visual mat on West side of lab (clear takeoff zone)
+    # Launchpad visual mat on West side of lab (clear multi-drone takeoff zone, low-saturation border)
     spawn_x = -hx + 2.3
     spawn_y = 0.0
     lines.append(
         f'<geom name="lab_launchpad" type="box" pos="{spawn_x:.2f} {spawn_y:.2f} 0.004" '
-        f'size="1.1 1.4 0.004" rgba="0.12 0.16 0.22 1" contype="0" conaffinity="0"/>'
+        f'size="1.45 2.45 0.004" rgba="0.12 0.15 0.20 1" contype="0" conaffinity="0"/>'
     )
     lines.append(
         f'<geom name="lab_launchpad_border" type="box" pos="{spawn_x:.2f} {spawn_y:.2f} 0.005" '
-        f'size="1.0 1.3 0.003" rgba="0.0 0.75 0.95 0.35" contype="0" conaffinity="0"/>'
+        f'size="1.35 2.35 0.003" rgba="0.22 0.30 0.38 0.45" contype="0" conaffinity="0"/>'
     )
 
     # Perimeter Workbenches along North & South walls
@@ -438,7 +439,7 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
             )
             lines.append(
                 f'<geom name="lab_cone_{c_idx}_t" type="cylinder" pos="{cx:.3f} {cy:.3f} 0.24" '
-                f'size="0.06 0.22" rgba="0.95 0.35 0.05 1"/>'
+                f'size="0.06 0.22" rgba="0.44 0.38 0.30 1"/>'
             )
             obstacles.append(BoxVolume(f"cone_{c_idx}", cx, cy, 0.24, 0.16, 0.16, 0.26, "clutter"))
 

@@ -8,6 +8,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
 
+from ..physics.flight_controller import CascadedFlightController
+
 
 @dataclass
 class ImuReading:
@@ -168,19 +170,83 @@ class Observation:
 
 
 class OnboardStabilizer:
-    """Optional pure-sensor attitude & altitude PID helper available to participants.
-    Computes normalized motor commands strictly from onboard IMU + barometer/ultrasonic.
+    """Pure-sensor attitude & altitude PID helper available to participants.
+
+    Delegates control math to CascadedFlightController (physics-normalized for
+    any 3"–12" frame) and fuses downward ultrasonic + barometer with outlier
+    rejection so flying over tables, equipment, or peer drones never spikes altitude.
     """
 
-    def __init__(self, hover_throttle: float = 0.55) -> None:
-        self.hover_throttle = float(hover_throttle)
-        self.roll = 0.0
-        self.pitch = 0.0
-        self.yaw = 0.0
-        self.alt_int = 0.0
-        self.prev_alt: Optional[float] = None
-        self.vz_filt = 0.0
+    def __init__(
+        self,
+        hover_throttle: float = 0.55,
+        roll_authority: Optional[float] = None,
+        pitch_authority: Optional[float] = None,
+        yaw_authority: Optional[float] = None,
+        motor_time_constant: float = 0.032,
+        nominal_voltage_v: Optional[float] = None,
+    ) -> None:
+        self._controller = CascadedFlightController(
+            hover_throttle=hover_throttle,
+            roll_authority=roll_authority,
+            pitch_authority=pitch_authority,
+            yaw_authority=yaw_authority,
+            motor_time_constant=motor_time_constant,
+            nominal_voltage_v=nominal_voltage_v,
+        )
+        self.hover_throttle = self._controller.hover_throttle
         self.prev_t: Optional[float] = None
+        self._alt_est: float = 0.15
+        self._prev_ultra: Optional[float] = None
+        self._baro_bias: Optional[float] = None
+
+    @property
+    def roll(self) -> float:
+        return self._controller.estimator.roll
+
+    @property
+    def pitch(self) -> float:
+        return self._controller.estimator.pitch
+
+    @property
+    def yaw(self) -> float:
+        return self._controller.estimator.yaw
+
+    def _estimate_altitude(self, obs: Observation) -> float:
+        cos_t = max(0.5, math.cos(self.roll) * math.cos(self.pitch))
+        u_valid = (
+            obs.ultrasonic is not None
+            and obs.ultrasonic.mount == "bottom"
+            and obs.ultrasonic.min_range_m + 0.01 < obs.ultrasonic.distance_m < obs.ultrasonic.max_range_m - 0.12
+        )
+        u_alt = obs.ultrasonic.distance_m * cos_t if u_valid else None
+        b_alt = obs.barometer.altitude_m if obs.barometer is not None else None
+
+        if u_alt is not None and b_alt is not None:
+            if self._baro_bias is None:
+                self._baro_bias = b_alt - u_alt
+            b_corr = b_alt - self._baro_bias
+            # Reject sudden downward sonar drops caused by flying over benches/chairs/peer drones
+            sudden_drop = self._prev_ultra is not None and (self._prev_ultra - u_alt) > 0.26
+            below_baro = (b_corr - u_alt) > 0.32
+            if sudden_drop or below_baro:
+                self._alt_est = 0.65 * self._alt_est + 0.35 * b_corr
+            else:
+                self._baro_bias = 0.985 * self._baro_bias + 0.015 * (b_alt - u_alt)
+                self._alt_est = 0.78 * u_alt + 0.22 * b_corr
+            self._prev_ultra = u_alt
+        elif u_alt is not None:
+            if self._prev_ultra is not None and (self._prev_ultra - u_alt) > 0.32:
+                # Slew gently rather than spiking on over-obstacle sonar drop
+                self._alt_est = 0.85 * self._alt_est + 0.15 * u_alt
+            else:
+                self._alt_est = u_alt
+            self._prev_ultra = u_alt
+        elif b_alt is not None:
+            b_corr = b_alt - (self._baro_bias or 0.0)
+            self._alt_est = 0.70 * self._alt_est + 0.30 * b_corr
+
+        return self._alt_est
 
     def compute(
         self,
@@ -192,54 +258,22 @@ class OnboardStabilizer:
     ) -> Tuple[float, float, float, float]:
         if obs.imu is None:
             return (0.0, 0.0, 0.0, 0.0)
-        dt = 0.02 if self.prev_t is None else max(0.005, min(0.1, obs.sim_time - self.prev_t))
+        dt = 0.024 if self.prev_t is None else max(0.004, min(0.1, obs.sim_time - self.prev_t))
         self.prev_t = obs.sim_time
-
-        ax, ay, az = float(obs.imu.accel[0]), float(obs.imu.accel[1]), float(obs.imu.accel[2])
-        gx, gy, gz = float(obs.imu.gyro[0]), float(obs.imu.gyro[1]), float(obs.imu.gyro[2])
-
-        self.roll += gx * dt
-        self.pitch += gy * dt
-        self.yaw = ((self.yaw + gz * dt + math.pi) % (2.0 * math.pi)) - math.pi
-        anorm = math.sqrt(ax * ax + ay * ay + az * az)
-        if 4.0 < anorm < 18.0:
-            acc_r = math.atan2(ay, az)
-            acc_p = math.atan2(-ax, math.sqrt(ay * ay + az * az))
-            self.roll = 0.96 * self.roll + 0.04 * acc_r
-            self.pitch = 0.96 * self.pitch + 0.04 * acc_p
-
-        # Fuse downward ultrasonic (when in valid range) with barometer for altitude estimate
-        alt_est = 0.15
-        if obs.ultrasonic is not None and obs.ultrasonic.mount == "bottom" and obs.ultrasonic.distance_m < obs.ultrasonic.max_range_m - 0.1:
-            alt_est = obs.ultrasonic.distance_m * max(0.5, math.cos(self.roll) * math.cos(self.pitch))
-            if obs.barometer is not None:
-                alt_est = 0.75 * alt_est + 0.25 * obs.barometer.altitude_m
-        elif obs.barometer is not None:
-            alt_est = obs.barometer.altitude_m
-
-        vz_raw = 0.0 if self.prev_alt is None else (alt_est - self.prev_alt) / dt
-        self.prev_alt = alt_est
-        self.vz_filt = 0.78 * self.vz_filt + 0.22 * float(np.clip(vz_raw, -4.0, 4.0))
-
-        # Scale control authority smoothly by hover_throttle (high-TWR quads need gentler throttle deltas)
-        gain_scale = max(0.35, min(1.2, self.hover_throttle / 0.55))
-        err = float(np.clip(target_altitude - alt_est, -1.5, 1.5))
-        self.alt_int = float(np.clip(self.alt_int + err * dt, -0.35, 0.35))
-        thr = self.hover_throttle + gain_scale * (0.20 * err + 0.10 * self.alt_int - 0.18 * self.vz_filt)
-        cos_t = max(0.65, math.cos(self.roll) * math.cos(self.pitch))
-        thr = float(np.clip(thr / cos_t, 0.12, 0.88))
-
-        tr = float(np.clip(target_roll, -0.28, 0.28))
-        tp = float(np.clip(target_pitch, -0.28, 0.28))
-        rc = float(np.clip(gain_scale * (0.20 * (tr - self.roll) - 0.055 * gx), -0.14, 0.14))
-        pc = float(np.clip(gain_scale * (0.20 * (tp - self.pitch) - 0.055 * gy), -0.14, 0.14))
-        yc = float(np.clip(gain_scale * (0.18 * (target_yaw_rate - gz)), -0.14, 0.14))
-
-        return (
-            float(np.clip(thr + rc - pc + yc, 0.0, 1.0)),
-            float(np.clip(thr - rc - pc - yc, 0.0, 1.0)),
-            float(np.clip(thr + rc + pc - yc, 0.0, 1.0)),
-            float(np.clip(thr - rc + pc + yc, 0.0, 1.0)),
+        alt_est = self._estimate_altitude(obs)
+        bat_v = obs.battery.voltage_v if obs.battery and obs.battery.voltage_v > 1.0 else None
+        motors_idle = bool(obs.motor_rpms.size > 0 and float(np.max(obs.motor_rpms)) < 300.0)
+        return self._controller.compute_motors(
+            accel=obs.imu.accel,
+            gyro=obs.imu.gyro,
+            altitude_est=alt_est,
+            target_altitude=target_altitude,
+            target_pitch=target_pitch,
+            target_roll=target_roll,
+            target_yaw_rate=target_yaw_rate,
+            dt=dt,
+            battery_voltage_v=bat_v,
+            stationary_hint=motors_idle and alt_est < 0.30,
         )
 
 
@@ -254,7 +288,12 @@ class DroneControllerAPI:
         self._gripper_open: float = 1.0
         self._logs: List[str] = []
         self._stabilizer = OnboardStabilizer(
-            hover_throttle=float(hardware_info.get("hover_throttle_fraction", 0.55))
+            hover_throttle=float(hardware_info.get("hover_throttle_fraction", 0.55)),
+            roll_authority=hardware_info.get("roll_authority_rad_s2"),
+            pitch_authority=hardware_info.get("pitch_authority_rad_s2"),
+            yaw_authority=hardware_info.get("yaw_authority_rad_s2"),
+            motor_time_constant=float(hardware_info.get("motor_time_constant_s", 0.032)),
+            nominal_voltage_v=hardware_info.get("nominal_voltage_v"),
         )
 
     def _set_observation(self, obs: Observation) -> None:

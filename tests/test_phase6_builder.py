@@ -87,6 +87,28 @@ class TestPhase6DroneBuilder(unittest.TestCase):
         self.assertIn("COMP_BATTERY_RULE", codes)
         self.assertIn("COMP_SENSOR_BLOCKED", codes)
 
+    def test_drone_config_from_dict_sanitizes_malformed_inputs(self):
+        from dronesim.hardware.config import DroneConfig
+
+        cfg = DroneConfig.from_dict({
+            "drone_id": "d_safe",
+            "name": "   Test   ",
+            "battery_offset_m": [float("nan"), 99.0, "bad"],
+            "color_hex": "not-a-color",
+            "sensors": [
+                {"sensor_id": "cam_pi3_std", "offset_m": [1, 2], "pitch_deg": -999, "yaw_deg": float("inf")},
+                "garbage_entry",
+            ],
+            "wiring": [{"bad": "wire"}],
+        })
+        self.assertEqual(cfg.name, "Test")
+        self.assertEqual(cfg.color_hex, "#38bdf8")
+        self.assertEqual(cfg.battery_offset_m, (0.0, 0.5, 0.025))
+        self.assertEqual(len(cfg.sensors), 1)
+        self.assertEqual(cfg.sensors[0].pitch_deg, -90.0)
+        self.assertEqual(cfg.sensors[0].yaw_deg, 0.0)
+        self.assertEqual(cfg.wiring, [])
+
 
 if __name__ == "__main__":
     unittest.main()

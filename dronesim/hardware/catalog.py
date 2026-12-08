@@ -13,7 +13,7 @@ class FrameSpec:
     size_inch: int
     mass_kg: float
     arm_length_m: float  # center to motor shaft
-    body_size_m: Tuple[float, float, float]  # half-extents or full L, W, H
+    body_size_m: Tuple[float, float, float]  # full L, W, H (m)
     max_prop_inch: float
     min_prop_inch: float
     motor_mount_mm: Tuple[int, ...]  # supported bolt patterns

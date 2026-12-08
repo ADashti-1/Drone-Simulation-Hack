@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
-from typing import Tuple
 
 import numpy as np
 
@@ -18,7 +16,7 @@ from ..hardware.catalog import (
     SENSORS,
 )
 from ..hardware.config import DroneConfig
-from ..hardware.validator import AIR_DENSITY, compute_motor_prop_max_thrust
+from ..hardware.validator import AIR_DENSITY, compute_motor_prop_max_thrust, validate_drone_config
 from .battery import BatteryModel, BatteryState
 
 
@@ -38,12 +36,11 @@ class QuadcopterPropulsionModel:
     aerodynamic drag, ground effect, and battery drain.
     """
 
-    # Motor spin directions: FL=+1 (CCW -> -Z reaction? Standard X-quad: FL CW(-1), FR CCW(+1), RL CCW(+1), RR CW(-1))
-    # Reaction torque around body +Z: CW motor produces +Z reaction torque on airframe, CCW produces -Z.
-    # Motor 0 (FL: +x,+y): CW  -> yaw reaction +1
-    # Motor 1 (FR: +x,-y): CCW -> yaw reaction -1
-    # Motor 2 (RL: -x,+y): CCW -> yaw reaction -1
-    # Motor 3 (RR: -x,-y): CW  -> yaw reaction +1
+    # X-quad reaction torque signs around body +Z (CW motor -> +Z airframe reaction, CCW -> -Z):
+    # M0 (FL: +x, +y): CW  -> +1
+    # M1 (FR: +x, -y): CCW -> -1
+    # M2 (RL: -x, +y): CCW -> -1
+    # M3 (RR: -x, -y): CW  -> +1
     YAW_SIGNS = np.array([1.0, -1.0, -1.0, 1.0], dtype=np.float64)
 
     def __init__(self, config: DroneConfig) -> None:
@@ -57,6 +54,8 @@ class QuadcopterPropulsionModel:
         self.battery = BatteryModel(config.battery_id)
 
         self.motor_positions = np.array(self.frame.motor_positions(), dtype=np.float64)  # (4, 3)
+        rep = validate_drone_config(config)
+        self.com = np.array(rep.specs.center_of_mass_m, dtype=np.float64) if rep.specs else np.zeros(3, dtype=np.float64)
 
         # Calibrate k_t, k_q from catalog + battery nominal point
         self.max_thrust_nom, self.max_rpm_nom, self.max_curr_nom = compute_motor_prop_max_thrust(
@@ -126,11 +125,11 @@ class QuadcopterPropulsionModel:
         # Reaction torques
         drag_torques = self.k_q * (n_rps ** 2)
 
-        # Total force & torque in body frame
+        # Total force & torque about center of mass in body frame
         force_body = np.array([0.0, 0.0, float(np.sum(thrusts))], dtype=np.float64)
         torque_body = np.zeros(3, dtype=np.float64)
         for i in range(4):
-            r = self.motor_positions[i]
+            r = self.motor_positions[i] - self.com
             f_vec = np.array([0.0, 0.0, thrusts[i]], dtype=np.float64)
             torque_body += np.cross(r, f_vec)
             torque_body[2] += self.YAW_SIGNS[i] * drag_torques[i]

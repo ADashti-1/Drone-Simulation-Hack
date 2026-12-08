@@ -5,8 +5,6 @@ decoupled physics/autonomy/render rates, multi-camera streaming, and competition
 from __future__ import annotations
 
 import base64
-import io
-import math
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
@@ -15,13 +13,13 @@ import cv2
 import mujoco
 import numpy as np
 
-from ..autonomy.runner import AutonomyProcessRunner
+from ..autonomy.runner import AutonomyProcessRunner, step_runners_parallel
 from ..competition.scoring import CompetitionScorer
 from ..competition.settings import CompetitionSettings
 from ..environment.world_assembler import AssembledWorld, assemble_world
 from ..hardware.catalog import GRIPPERS
 from ..hardware.config import DroneConfig
-from ..hardware.validator import validate_drone_config
+from ..hardware.validator import compute_control_authority, validate_drone_config
 from ..physics.propulsion import QuadcopterPropulsionModel
 from ..sensors.sensor_suite import DroneSensorSuite
 
@@ -54,19 +52,20 @@ class SimulationSession:
         self.error_message: Optional[str] = None
         self.audit_log: List[Dict[str, Any]] = []
 
-        # Orbit camera state for 3rd-person spectator viewport
+        # Default orbit camera state for 3rd-person spectator viewport
         self.orbit_azimuth: float = 135.0
         self.orbit_elevation: float = -24.0
         self.orbit_distance: float = 4.2
         self.focus_drone_id: str = drone_configs[0].drone_id if drone_configs else "drone_1"
 
-        # Replay buffer (stores MuJoCo qpos + telemetry snapshots every 0.1s up to 1200 frames)
+        # Replay buffer (stores MuJoCo qpos snapshots every 0.1s up to 1200 frames)
         self.replay_frames: List[Dict[str, Any]] = []
         self._last_replay_t: float = -1.0
         self.replay_mode: bool = False
         self.replay_index: int = 0
+        self._live_snapshot: Optional[Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]] = None
 
-        # Active components initialized in build()
+        # Active components initialized in _build_world()
         self.world: Optional[AssembledWorld] = None
         self.propulsion: Dict[str, QuadcopterPropulsionModel] = {}
         self.sensors: Dict[str, DroneSensorSuite] = {}
@@ -76,9 +75,11 @@ class SimulationSession:
         self._gripper_cmds: Dict[str, float] = {}
         self._last_observations: Dict[str, Dict[str, Any]] = {}
         self._main_renderer: Optional[mujoco.Renderer] = None
-        self._latest_frames_b64: Dict[str, str] = {}
+        self._cam_renderer: Optional[mujoco.Renderer] = None
+        self._view_scene_option = mujoco.MjvOption()
+        self._view_scene_option.sitegroup[:] = 0
 
-        self._autonomy_interval_s = 0.024  # ~42 Hz autonomy loop (physics runs at 250 Hz!)
+        self._autonomy_interval_s = 0.024  # ~42 Hz autonomy loop (physics runs at 250 Hz)
         self._last_autonomy_t = -1.0
         self._build_world()
 
@@ -119,13 +120,15 @@ class SimulationSession:
                 )
                 self._motor_cmds[did] = np.zeros(4, dtype=np.float64)
                 self._gripper_cmds[did] = 1.0
-            self.scorer = CompetitionScorer(self.world, self.settings)
+            self.scorer = CompetitionScorer(self.world, self.settings, team_id=self.team_id)
             self.sim_time = 0.0
             self.step_count = 0
             self._last_autonomy_t = -1.0
             self._last_replay_t = -1.0
             self.replay_frames.clear()
             self.replay_mode = False
+            self.replay_index = 0
+            self._live_snapshot = None
             self.error_message = None
             self.status = "idle"
             # Initial non-GL sensor warm-up (camera renderers initialize lazily on GL thread)
@@ -143,12 +146,14 @@ class SimulationSession:
         for s in self.sensors.values():
             s.close()
         self.sensors.clear()
-        if self._main_renderer is not None:
-            try:
-                self._main_renderer.close()
-            except Exception:
-                pass
-            self._main_renderer = None
+        for attr in ("_main_renderer", "_cam_renderer"):
+            rend = getattr(self, attr, None)
+            if rend is not None:
+                try:
+                    rend.close()
+                except Exception:
+                    pass
+                setattr(self, attr, None)
 
     def close(self) -> None:
         with self._lock:
@@ -168,25 +173,30 @@ class SimulationSession:
                     self._audit("start_blocked", msg)
                     return False, msg
 
-            # Stop any old runners and start fresh isolated processes
             for r in self.runners.values():
                 r.stop()
             self.runners.clear()
 
-            if run_autonomy:
-                for dcfg in self.drone_configs:
+            if run_autonomy and self.world is not None:
+                started: Dict[str, AutonomyProcessRunner] = {}
+                for idx, dcfg in enumerate(self.drone_configs):
                     did = dcfg.drone_id
                     code = self.drone_scripts.get(did) or self.drone_scripts.get("default") or ""
                     if not code.strip():
                         continue
                     rep = validate_drone_config(dcfg)
+                    auth = compute_control_authority(dcfg, rep.specs) if rep.specs else {}
                     hw_info = {
                         "drone_id": did,
                         "name": dcfg.name,
+                        "drone_index": idx,
+                        "fleet_size": len(self.drone_configs),
                         "total_mass_kg": rep.specs.total_mass_kg if rep.specs else 0.6,
                         "hover_throttle_fraction": rep.specs.hover_throttle_fraction if rep.specs else 0.55,
+                        "nominal_voltage_v": rep.specs.nominal_voltage_v if rep.specs else 14.8,
                         "has_gripper": bool(dcfg.gripper_id),
                         "installed_sensors": [s.sensor_id for s in dcfg.sensors],
+                        **auth,
                     }
                     runner = AutonomyProcessRunner(
                         drone_id=did,
@@ -197,12 +207,18 @@ class SimulationSession:
                     )
                     if not runner.start():
                         msg = f"Autonomy startup error ({did}): {runner.last_error}"
+                        # Clean up any already-started workers so zero subprocesses leak
+                        for prev in started.values():
+                            prev.stop()
+                        self.runners = {did: runner}  # preserve failed runner diagnostics for telemetry
                         self.error_message = msg
                         self.status = "error"
                         self._audit("autonomy_error", msg)
                         return False, msg
-                    self.runners[did] = runner
+                    started[did] = runner
+                self.runners = started
 
+            self._restore_live_snapshot_if_needed()
             self.replay_mode = False
             self.error_message = None
             self.status = "running"
@@ -215,9 +231,20 @@ class SimulationSession:
                 self.status = "paused"
                 self._audit("sim_paused", f"Paused at t={self.sim_time:.2f}s")
 
+    def _restore_live_snapshot_if_needed(self) -> None:
+        if self._live_snapshot is not None and self.world is not None:
+            qpos, qvel, ctrl, xfrc = self._live_snapshot
+            self.world.data.qpos[:] = qpos
+            self.world.data.qvel[:] = qvel
+            self.world.data.ctrl[:] = ctrl
+            self.world.data.xfrc_applied[:] = xfrc
+            mujoco.mj_forward(self.world.model, self.world.data)
+            self._live_snapshot = None
+
     def resume(self) -> None:
         with self._lock:
             if self.status == "paused":
+                self._restore_live_snapshot_if_needed()
                 self.replay_mode = False
                 self.status = "running"
                 self._audit("sim_resumed", f"Resumed at t={self.sim_time:.2f}s")
@@ -247,7 +274,7 @@ class SimulationSession:
                 self._gripper_cmds[drone_id] = float(np.clip(gripper_open, 0.0, 1.0))
 
     def step_physics(self, num_substeps: int = 10) -> None:
-        """Advance physics by num_substeps * dt, triggering autonomy at 25 Hz and scoring every step."""
+        """Advance physics by num_substeps * dt, stepping autonomy (~42 Hz) in parallel and scoring every step."""
         with self._lock:
             if self.status != "running" or self.world is None or self.scorer is None:
                 return
@@ -258,9 +285,10 @@ class SimulationSession:
                 if self.status != "running":
                     break
 
-                # Autonomy control tick at 25 Hz
+                # Autonomy control tick (~42 Hz) with parallel scatter/gather across all drones
                 if self.sim_time - self._last_autonomy_t >= self._autonomy_interval_s - 1e-6:
                     self._last_autonomy_t = self.sim_time
+                    batch: List[Tuple[str, AutonomyProcessRunner, Dict[str, Any]]] = []
                     for did, suite in self.sensors.items():
                         bat = self.propulsion[did].battery.get_state()
                         obs = suite.get_observation(
@@ -275,18 +303,27 @@ class SimulationSession:
                         )
                         self._last_observations[did] = obs
                         runner = self.runners.get(did)
-                        if runner is not None:
-                            action = runner.step(obs)
+                        if runner is not None and runner.status in ("running", "error"):
+                            batch.append((did, runner, obs))
+
+                    if batch:
+                        actions = step_runners_parallel(batch)
+                        for did, runner, _ in batch:
+                            action = actions.get(did)
                             if action is not None:
                                 self._motor_cmds[did] = np.clip(
                                     np.asarray(action["motors"], dtype=np.float64), 0.0, 1.0
                                 )
                                 self._gripper_cmds[did] = float(np.clip(action.get("gripper_open", 1.0), 0.0, 1.0))
-                            elif runner.last_error:
-                                self._audit("autonomy_step_warn", f"{did}: {runner.last_error}")
+                            else:
+                                # Cut motors safely if a worker timed out or threw an exception
+                                self._motor_cmds[did] = np.zeros(4, dtype=np.float64)
+                                if runner.last_error:
+                                    self._audit("autonomy_step_warn", f"{did}: {runner.last_error}")
 
-                # Apply real propulsion wrenches & physical servo gripper positions for every drone
+                # Apply propulsion wrenches & physical servo gripper positions for every drone
                 total_energy_wh = 0.0
+                energy_by_drone: Dict[str, float] = {}
                 for did, handle in self.world.drones.items():
                     bid = handle.body_id
                     rot = d.xmat[bid].reshape(3, 3)
@@ -295,7 +332,6 @@ class SimulationSession:
                     angvel_body = d.qvel[handle.freejoint_qvel_adr + 3 : handle.freejoint_qvel_adr + 6]
                     alt_z = float(d.xpos[bid][2])
 
-                    # Gripper actuator target position (physical MuJoCo position servo)
                     grip_active = False
                     if handle.gripper_left_act_id >= 0 and handle.config.gripper_id:
                         gspec = GRIPPERS[handle.config.gripper_id]
@@ -313,23 +349,25 @@ class SimulationSession:
                     )
                     d.xfrc_applied[bid, 0:3] = rot @ p_out.force_body
                     d.xfrc_applied[bid, 3:6] = rot @ p_out.torque_body
-                    total_energy_wh += p_out.battery_state.energy_used_wh
+                    e_wh = p_out.battery_state.energy_used_wh
+                    energy_by_drone[did] = e_wh
+                    total_energy_wh += e_wh
 
                 mujoco.mj_step(m, d)
                 self.sim_time += dt
                 self.step_count += 1
 
-                # Update sensors (sharing ONE single OpenGL renderer on the GL thread to prevent Windows WGL contention)
-                shared_r = None
+                # Update sensors using a dedicated 4:3 onboard camera renderer (zero aspect squish)
+                shared_cam_r = None
                 if self.enable_camera_render:
-                    if self._main_renderer is None:
-                        self._main_renderer = mujoco.Renderer(m, height=380, width=640)
-                    shared_r = self._main_renderer
+                    if self._cam_renderer is None:
+                        self._cam_renderer = mujoco.Renderer(m, height=180, width=240)
+                    shared_cam_r = self._cam_renderer
                 for suite in self.sensors.values():
-                    suite.update(self.sim_time, dt, shared_renderer=shared_r)
+                    suite.update(self.sim_time, dt, shared_renderer=shared_cam_r)
 
                 # Update independent competition scorer
-                self.scorer.update(self.sim_time, dt, total_energy_wh)
+                self.scorer.update(self.sim_time, dt, total_energy_wh, energy_by_drone=energy_by_drone)
 
                 # Record replay frame every 0.1s
                 if self.sim_time - self._last_replay_t >= 0.10:
@@ -357,6 +395,14 @@ class SimulationSession:
         with self._lock:
             if not self.replay_frames or self.world is None:
                 return False
+            if not self.replay_mode and self._live_snapshot is None:
+                d = self.world.data
+                self._live_snapshot = (
+                    d.qpos.copy(),
+                    d.qvel.copy(),
+                    d.ctrl.copy(),
+                    d.xfrc_applied.copy(),
+                )
             idx = max(0, min(len(self.replay_frames) - 1, int(frame_index)))
             self.replay_mode = True
             self.replay_index = idx
@@ -364,6 +410,8 @@ class SimulationSession:
                 self.status = "paused"
             snap = self.replay_frames[idx]
             self.world.data.qpos[:] = np.array(snap["qpos"], dtype=np.float64)
+            self.world.data.qvel[:] = 0.0
+            self.world.data.xfrc_applied[:] = 0.0
             mujoco.mj_forward(self.world.model, self.world.data)
             return True
 
@@ -375,48 +423,81 @@ class SimulationSession:
             if focus_drone_id and self.world and focus_drone_id in self.world.drones:
                 self.focus_drone_id = focus_drone_id
 
-    def render_view_jpeg_b64(self, view_mode: str = "third_person", width: int = 640, height: int = 380) -> Optional[str]:
-        """Render requested view mode ('third_person', 'drone_fpv', 'top_down') as base64 JPEG."""
+    def render_view_jpeg_b64(
+        self,
+        view_mode: str = "third_person",
+        width: int = 640,
+        height: int = 380,
+        focus_drone_id: Optional[str] = None,
+        azimuth: Optional[float] = None,
+        elevation: Optional[float] = None,
+        distance: Optional[float] = None,
+        jpeg_quality: int = 76,
+    ) -> Optional[str]:
+        """Render requested view mode as base64 JPEG without mutating shared camera state.
+
+        Supported view modes: 'third_person', 'drone_fpv', 'drone_fpv_secondary', 'top_down'.
+        """
         with self._lock:
             if self.world is None:
                 return None
 
-            if view_mode == "drone_fpv":
-                suite = self.sensors.get(self.focus_drone_id) or next(iter(self.sensors.values()), None)
+            target_did = (
+                focus_drone_id
+                if (focus_drone_id and focus_drone_id in self.world.drones)
+                else self.focus_drone_id
+            )
+            quality = max(30, min(95, int(jpeg_quality)))
+
+            if view_mode in ("drone_fpv", "drone_fpv_secondary"):
+                cam_idx = 1 if view_mode == "drone_fpv_secondary" else 0
+                suite = self.sensors.get(target_did) or next(iter(self.sensors.values()), None)
                 if suite is not None:
-                    frame = suite.get_latest_camera_frame(0)
+                    frame = suite.get_latest_camera_frame(cam_idx)
+                    if frame is None and cam_idx > 0:
+                        frame = suite.get_latest_camera_frame(0)
                     if frame is not None:
-                        # Upscale actual noisy/distorted sensor frame cleanly for display
                         disp = cv2.resize(frame, (width, height), interpolation=cv2.INTER_NEAREST)
                         bgr = cv2.cvtColor(disp, cv2.COLOR_RGB2BGR)
-                        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+                        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), max(quality, 78)])
                         return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
 
             if self._main_renderer is None:
                 self._main_renderer = mujoco.Renderer(self.world.model, height=380, width=640)
 
             if view_mode == "top_down":
-                self._main_renderer.update_scene(self.world.data, camera="cam_topdown")
-            elif view_mode == "drone_fpv":
-                handle = self.world.drones.get(self.focus_drone_id) or next(iter(self.world.drones.values()))
-                cam_name = handle.camera_names[0] if handle.camera_names else f"{handle.prefix}chase_fpv"
-                self._main_renderer.update_scene(self.world.data, camera=cam_name)
+                self._main_renderer.update_scene(
+                    self.world.data, camera="cam_topdown", scene_option=self._view_scene_option
+                )
+            elif view_mode in ("drone_fpv", "drone_fpv_secondary"):
+                handle = self.world.drones.get(target_did) or next(iter(self.world.drones.values()))
+                if view_mode == "drone_fpv_secondary" and len(handle.camera_names) > 1:
+                    cam_name = handle.camera_names[1]
+                elif handle.camera_names:
+                    cam_name = handle.camera_names[0]
+                else:
+                    cam_name = f"{handle.prefix}chase_fpv"
+                self._main_renderer.update_scene(
+                    self.world.data, camera=cam_name, scene_option=self._view_scene_option
+                )
             else:
                 cam = mujoco.MjvCamera()
                 cam.type = mujoco.mjtCamera.mjCAMERA_FREE
-                handle = self.world.drones.get(self.focus_drone_id) or next(iter(self.world.drones.values()))
+                handle = self.world.drones.get(target_did) or next(iter(self.world.drones.values()))
                 pos = self.world.data.xpos[handle.body_id]
                 cam.lookat[:] = [float(pos[0]), float(pos[1]), max(0.6, float(pos[2]))]
-                cam.distance = self.orbit_distance
-                cam.azimuth = self.orbit_azimuth
-                cam.elevation = self.orbit_elevation
-                self._main_renderer.update_scene(self.world.data, camera=cam)
+                cam.distance = float(np.clip(distance, 1.0, 18.0)) if distance is not None else self.orbit_distance
+                cam.azimuth = (float(azimuth) % 360.0) if azimuth is not None else self.orbit_azimuth
+                cam.elevation = float(np.clip(elevation, -85.0, -4.0)) if elevation is not None else self.orbit_elevation
+                self._main_renderer.update_scene(
+                    self.world.data, camera=cam, scene_option=self._view_scene_option
+                )
 
             rgb = self._main_renderer.render()
             if rgb.shape[1] != width or rgb.shape[0] != height:
                 rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 76])
+            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
             return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
 
     def get_telemetry(self, include_privileged_host_info: bool = False) -> Dict[str, Any]:
@@ -426,14 +507,29 @@ class SimulationSession:
         """
         with self._lock:
             drones_info: Dict[str, Any] = {}
-            for did, dcfg in ((d.drone_id, d) for d in self.drone_configs):
+            for dcfg in self.drone_configs:
+                did = dcfg.drone_id
                 bat = self.propulsion[did].battery.get_state()
                 obs = self._last_observations.get(did) or {}
                 runner = self.runners.get(did)
+                crashed = bool(self.scorer and self.scorer.is_drone_crashed(did))
+
+                if crashed:
+                    drone_status = "crashed"
+                elif runner is not None:
+                    drone_status = runner.status
+                elif self.status == "running":
+                    drone_status = "running"
+                else:
+                    drone_status = "idle"
+
+                handle = self.world.drones.get(did) if self.world else None
                 d_entry: Dict[str, Any] = {
                     "drone_id": did,
                     "name": dcfg.name,
                     "color_hex": dcfg.color_hex,
+                    "status": drone_status,
+                    "num_cameras": len(handle.camera_names) if handle else 0,
                     "battery_pct": round(bat.soc * 100.0, 1),
                     "battery_v": round(bat.terminal_v, 2),
                     "current_a": round(bat.current_a, 1),
@@ -448,9 +544,12 @@ class SimulationSession:
                     "gripper": obs.get("gripper"),
                     "logs": list(runner.logs[-15:]) if runner else [],
                     "last_error": runner.last_error if runner else None,
+                    "error_line": runner.last_error_line if runner else None,
+                    "traceback": runner.last_traceback if runner else None,
+                    "score": self.scorer.get_drone_score_dict(did) if self.scorer else {},
                 }
-                if include_privileged_host_info and self.world and did in self.world.drones:
-                    pos = self.world.data.xpos[self.world.drones[did].body_id]
+                if include_privileged_host_info and handle is not None and self.world is not None:
+                    pos = self.world.data.xpos[handle.body_id]
                     d_entry["true_pos_m"] = [round(float(pos[0]), 3), round(float(pos[1]), 3), round(float(pos[2]), 3)]
                 drones_info[did] = d_entry
 

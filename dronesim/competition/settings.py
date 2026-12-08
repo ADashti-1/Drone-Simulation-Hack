@@ -115,9 +115,15 @@ class CompetitionSettings:
     def from_dict(cls, data: Dict[str, Any]) -> "CompetitionSettings":
         kw = dict(data)
         if isinstance(kw.get("track_a_weights"), dict):
-            kw["track_a_weights"] = TrackAScoringWeights(**kw["track_a_weights"])
+            valid_a = TrackAScoringWeights.__dataclass_fields__.keys()
+            kw["track_a_weights"] = TrackAScoringWeights(
+                **{k: v for k, v in kw["track_a_weights"].items() if k in valid_a}
+            )
         if isinstance(kw.get("track_b_weights"), dict):
-            kw["track_b_weights"] = TrackBScoringWeights(**kw["track_b_weights"])
+            valid_b = TrackBScoringWeights.__dataclass_fields__.keys()
+            kw["track_b_weights"] = TrackBScoringWeights(
+                **{k: v for k, v in kw["track_b_weights"].items() if k in valid_b}
+            )
         if isinstance(kw.get("hoop_color_rgb"), list):
             kw["hoop_color_rgb"] = tuple(kw["hoop_color_rgb"])
         valid_fields = cls.__dataclass_fields__.keys()

@@ -5,18 +5,30 @@ from __future__ import annotations
 import math
 from typing import Dict, List, Tuple
 
-from ..hardware.catalog import BATTERIES, FRAMES, GRIPPERS, MOTORS, PROPELLERS, SENSORS
+from ..hardware.catalog import BATTERIES, FRAMES, GRIPPERS, PROPELLERS, SENSORS
 from ..hardware.config import DroneConfig
 from ..hardware.validator import validate_drone_config
 
 
-def _hex_to_rgba(hex_color: str, alpha: float = 1.0) -> str:
+def _hex_to_rgba(hex_color: str, alpha: float = 1.0, max_sat: float = 0.42) -> str:
+    """Convert hex color to RGBA string, softly muting saturation so peer drones
+    never trigger false HSV target detections on Track A hoops or Track B objects.
+    """
     h = hex_color.lstrip("#")
     if len(h) != 6:
-        return f"0.1 0.7 0.9 {alpha}"
+        return f"0.36 0.44 0.52 {alpha:.2f}"
     r = int(h[0:2], 16) / 255.0
     g = int(h[2:4], 16) / 255.0
     b = int(h[4:6], 16) / 255.0
+    cmax = max(r, g, b)
+    cmin = min(r, g, b)
+    if cmax > 1e-4:
+        sat = (cmax - cmin) / cmax
+        if sat > max_sat:
+            scale = max_sat / sat
+            r = cmax - (cmax - r) * scale
+            g = cmax - (cmax - g) * scale
+            b = cmax - (cmax - b) * scale
     return f"{r:.3f} {g:.3f} {b:.3f} {alpha:.2f}"
 
 
@@ -38,7 +50,7 @@ def _camera_xyaxes(pitch_deg: float, yaw_deg: float) -> str:
     rz = 0.0
     rnorm = math.hypot(rx, ry)
     if rnorm < 1e-5:
-        rx, ry, rz = 0.0, -1.0, 0.0
+        rx, ry, rz = math.sin(y), -math.cos(y), 0.0
     else:
         rx, ry = rx / rnorm, ry / rnorm
     # Up vector = right x forward
@@ -73,8 +85,8 @@ def build_drone_mjcf_parts(
     bx, by, bz = frame.body_size_m
     hx, hy, hz = bx * 0.5, by * 0.5, bz * 0.5
     prop_r = prop.diameter_m * 0.5
-    accent_rgba = _hex_to_rgba(config.color_hex, 1.0)
-    prop_rgba = _hex_to_rgba(config.color_hex, 0.28)
+    accent_rgba = _hex_to_rgba(config.color_hex, 1.0, max_sat=0.42)
+    prop_rgba = "0.22 0.25 0.30 0.26"
 
     # Landing skids extend beneath battery or gripper so drone sits stably on ground
     skid_drop = hz + 0.032
@@ -114,7 +126,7 @@ def build_drone_mjcf_parts(
     )
     lines.append(
         f'  <geom name="{prefix}front_led" type="box" pos="{hx + 0.004:.4f} 0 0" '
-        f'size="0.005 {hy * 0.55:.4f} 0.005" rgba="0.1 1.0 0.4 1" '
+        f'size="0.005 {hy * 0.55:.4f} 0.005" rgba="0.82 0.90 0.98 1" '
         f'contype="0" conaffinity="0" mass="0"/>'
     )
 
@@ -159,11 +171,12 @@ def build_drone_mjcf_parts(
             f'size="{prop_r:.4f} 0.004" rgba="{prop_rgba}" mass="0" friction="0.4 0.01 0.01"/>'
         )
         lines.append(
-            f'  <site name="{prefix}motor_site_{idx}" pos="{mx:.4f} {my:.4f} {mz + 0.020:.4f}" size="0.006" rgba="1 0.4 0.1 0.7"/>'
+            f'  <site name="{prefix}motor_site_{idx}" group="3" pos="{mx:.4f} {my:.4f} {mz + 0.020:.4f}" size="0.006" rgba="0.5 0.5 0.55 0.5"/>'
         )
 
     # Installed sensors (cameras + LiDAR + ultrasonic visual housings & sites)
     cam_index = 0
+    lidar_site_emitted = False
     for s_idx, s_inst in enumerate(config.sensors):
         spec = SENSORS.get(s_inst.sensor_id)
         if spec is None:
@@ -189,10 +202,12 @@ def build_drone_mjcf_parts(
             )
             lines.append(
                 f'  <geom name="{prefix}lidar_ring_{s_idx}" type="cylinder" pos="{ox:.4f} {oy:.4f} {oz + 0.008:.4f}" '
-                f'size="0.029 0.004" rgba="0.0 0.85 1.0 0.9" contype="0" conaffinity="0" mass="0"/>'
+                f'size="0.029 0.004" rgba="0.32 0.42 0.50 0.9" contype="0" conaffinity="0" mass="0"/>'
             )
+            site_name = f"{prefix}lidar_site" if not lidar_site_emitted else f"{prefix}lidar_site_{s_idx}"
+            lidar_site_emitted = True
             lines.append(
-                f'  <site name="{prefix}lidar_site" pos="{ox:.4f} {oy:.4f} {oz + 0.008:.4f}" size="0.005" rgba="0 1 1 0.8"/>'
+                f'  <site name="{site_name}" group="3" pos="{ox:.4f} {oy:.4f} {oz + 0.008:.4f}" size="0.005" rgba="0.4 0.5 0.6 0.6"/>'
             )
         elif spec.category == "ultrasonic":
             lines.append(
@@ -200,8 +215,8 @@ def build_drone_mjcf_parts(
                 f'size="0.008 0.018 0.006" material="mat_aluminum" contype="0" conaffinity="0" mass="0"/>'
             )
 
-    # IMU site at body origin
-    lines.append(f'  <site name="{prefix}imu_site" pos="0 0 0" size="0.005" rgba="1 1 0 0.4"/>')
+    # IMU site at body origin (group 3 keeps physics sites invisible in cameras)
+    lines.append(f'  <site name="{prefix}imu_site" group="3" pos="0 0 0" size="0.005" rgba="0.6 0.6 0.6 0.4"/>')
     # Third-person chase camera attached loosely in world later, plus onboard backup FPV cam if no camera installed
     if cam_index == 0:
         lines.append(
@@ -227,8 +242,8 @@ def build_drone_mjcf_parts(
             f'size="0.024 {half_open + 0.015:.4f} 0.012" material="mat_dark_metal" mass="0"/>'
         )
         lines.append(
-            f'  <site name="{prefix}gripper_center" pos="0 0 {g_mount_z - f_len * 0.65:.4f}" '
-            f'size="0.008" rgba="1 0.6 0 0.5"/>'
+            f'  <site name="{prefix}gripper_center" group="3" pos="0 0 {g_mount_z - f_len * 0.65:.4f}" '
+            f'size="0.008" rgba="0.5 0.5 0.55 0.5"/>'
         )
 
         # Left finger (+Y) and Right finger (-Y) with sliding prismatic servo joints

@@ -2,8 +2,42 @@
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, List, Optional, Tuple
+
+_HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+
+
+def _safe_vec3(val: Any, default: Tuple[float, float, float], bound: float = 1.0) -> Tuple[float, float, float]:
+    if not isinstance(val, (list, tuple)) or len(val) != 3:
+        return default
+    out: List[float] = []
+    for item, fallback in zip(val, default):
+        try:
+            f = float(item)
+            if not math.isfinite(f):
+                f = fallback
+        except (TypeError, ValueError):
+            f = fallback
+        out.append(max(-bound, min(bound, f)))
+    return (out[0], out[1], out[2])
+
+
+def _safe_float(val: Any, default: float, lo: float, hi: float) -> float:
+    try:
+        f = float(val)
+        if not math.isfinite(f):
+            return default
+        return max(lo, min(hi, f))
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_color(val: Any, default: str = "#38bdf8") -> str:
+    s = str(val or "").strip()
+    return s if _HEX_COLOR_RE.match(s) else default
 
 
 @dataclass
@@ -45,40 +79,55 @@ class DroneConfig:
 
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> "DroneConfig":
-        sensors = [
-            SensorInstall(
-                sensor_id=s["sensor_id"],
-                mount_name=s.get("mount_name", "front"),
-                offset_m=tuple(s.get("offset_m", (0.0, 0.0, 0.0))),
-                pitch_deg=float(s.get("pitch_deg", 0.0)),
-                yaw_deg=float(s.get("yaw_deg", 0.0)),
-                custom_params=dict(s.get("custom_params", {})),
+        if not isinstance(data, dict):
+            raise ValueError("DroneConfig payload must be an object.")
+        raw_sensors = data.get("sensors", [])
+        if not isinstance(raw_sensors, list):
+            raw_sensors = []
+        sensors: List[SensorInstall] = []
+        for s in raw_sensors:
+            if not isinstance(s, dict) or not s.get("sensor_id"):
+                continue
+            sensors.append(
+                SensorInstall(
+                    sensor_id=str(s["sensor_id"]).strip(),
+                    mount_name=str(s.get("mount_name", "front")).strip() or "front",
+                    offset_m=_safe_vec3(s.get("offset_m"), (0.0, 0.0, 0.0), bound=0.8),
+                    pitch_deg=_safe_float(s.get("pitch_deg", 0.0), 0.0, -90.0, 90.0),
+                    yaw_deg=_safe_float(s.get("yaw_deg", 0.0), 0.0, -180.0, 180.0),
+                    custom_params=dict(s.get("custom_params")) if isinstance(s.get("custom_params"), dict) else {},
+                )
             )
-            for s in data.get("sensors", [])
-        ]
-        wiring = [
-            WiringConnection(
-                source=w["source"],
-                source_port=w["source_port"],
-                target=w["target"],
-                target_port=w["target_port"],
-            )
-            for w in data.get("wiring", [])
-        ]
+        raw_wiring = data.get("wiring", [])
+        if not isinstance(raw_wiring, list):
+            raw_wiring = []
+        wiring: List[WiringConnection] = []
+        for w in raw_wiring:
+            if not isinstance(w, dict):
+                continue
+            if all(k in w for k in ("source", "source_port", "target", "target_port")):
+                wiring.append(
+                    WiringConnection(
+                        source=str(w["source"]).strip(),
+                        source_port=str(w["source_port"]).strip(),
+                        target=str(w["target"]).strip(),
+                        target_port=str(w["target_port"]).strip(),
+                    )
+                )
         return cls(
-            drone_id=data.get("drone_id", "drone_1"),
-            name=data.get("name", "Custom Drone"),
-            frame_id=data.get("frame_id", "frame_5in"),
-            motor_id=data.get("motor_id", "motor_2207_1850kv"),
-            propeller_id=data.get("propeller_id", "prop_5x31"),
-            esc_id=data.get("esc_id", "esc_45a"),
-            fc_id=data.get("fc_id", "fc_f722"),
-            battery_id=data.get("battery_id", "bat_4s_1550"),
-            gripper_id=data.get("gripper_id") or None,
+            drone_id=str(data.get("drone_id", "drone_1")).strip() or "drone_1",
+            name=(str(data.get("name", "Custom Drone")).strip() or "Custom Drone")[:64],
+            frame_id=str(data.get("frame_id", "frame_5in")).strip(),
+            motor_id=str(data.get("motor_id", "motor_2207_1850kv")).strip(),
+            propeller_id=str(data.get("propeller_id", "prop_5x31")).strip(),
+            esc_id=str(data.get("esc_id", "esc_45a")).strip(),
+            fc_id=str(data.get("fc_id", "fc_f722")).strip(),
+            battery_id=str(data.get("battery_id", "bat_4s_1550")).strip(),
+            gripper_id=str(data["gripper_id"]).strip() if data.get("gripper_id") else None,
             sensors=sensors,
             wiring=wiring,
-            battery_offset_m=tuple(data.get("battery_offset_m", (0.0, 0.0, 0.025))),
-            color_hex=data.get("color_hex", "#00d4ff"),
+            battery_offset_m=_safe_vec3(data.get("battery_offset_m"), (0.0, 0.0, 0.025), bound=0.5),
+            color_hex=_safe_color(data.get("color_hex"), "#38bdf8"),
         )
 
 
@@ -146,8 +195,8 @@ def create_default_track_a_drone(drone_id: str = "drone_1", name: str = "Vortex-
         gripper_id=None,
         sensors=sensors,
         wiring=build_standard_wiring(sensors, None),
-        battery_offset_m=(0.0, 0.0, -0.015),
-        color_hex="#00d4ff",
+        battery_offset_m=(-0.002, 0.0, -0.015),
+        color_hex="#64748b",
     )
 
 
@@ -171,8 +220,8 @@ def create_default_track_b_drone(drone_id: str = "drone_1", name: str = "Strider
         gripper_id="gripper_standard",
         sensors=sensors,
         wiring=build_standard_wiring(sensors, "gripper_standard"),
-        battery_offset_m=(0.0, 0.0, 0.030),
-        color_hex="#ff9f1c",
+        battery_offset_m=(-0.002, 0.0, 0.030),
+        color_hex="#475569",
     )
 
 
@@ -194,8 +243,8 @@ def create_micro_3inch_drone(drone_id: str = "drone_micro", name: str = "Apex-3 
         gripper_id=None,
         sensors=sensors,
         wiring=build_standard_wiring(sensors, None),
-        battery_offset_m=(0.0, 0.0, -0.012),
-        color_hex="#2ec4b6",
+        battery_offset_m=(-0.004, 0.0, -0.012),
+        color_hex="#5b7c99",
     )
 
 
@@ -219,6 +268,6 @@ def create_heavy_9inch_drone(drone_id: str = "drone_heavy", name: str = "Atlas-9
         gripper_id="gripper_heavy",
         sensors=sensors,
         wiring=build_standard_wiring(sensors, "gripper_heavy"),
-        battery_offset_m=(0.0, 0.0, 0.038),
-        color_hex="#e71d36",
+        battery_offset_m=(-0.018, 0.0, 0.038),
+        color_hex="#71717a",
     )

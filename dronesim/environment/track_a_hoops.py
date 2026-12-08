@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import List, Tuple
 
 from .lab_generator import LabLayout
@@ -103,8 +103,11 @@ def generate_hoops(
             if any(math.dist((cx, cy, cz), h.center) < max(1.65, config.hoop_diameter_m * 1.4) for h in hoops):
                 continue
 
-            # Keep clear of launchpad
-            if math.hypot(cx - lab.spawn_zone_center[0], cy - lab.spawn_zone_center[1]) < 1.8:
+            # Keep clear of full multi-drone launchpad corridor
+            if (
+                math.hypot(cx - lab.spawn_zone_center[0], cy - lab.spawn_zone_center[1]) < 1.9
+                or (cx < lab.spawn_zone_center[0] + 1.8 and abs(cy - lab.spawn_zone_center[1]) < 2.6)
+            ):
                 continue
 
             # Check clearance against lab furniture obstacles
@@ -181,10 +184,10 @@ def generate_hoops(
                 f'fromto="0 {y0:.4f} {z0:.4f} 0 {y1:.4f} {z1:.4f}" size="{tube_r:.4f}" '
                 f'rgba="{rgba}" friction="0.6 0.01 0.01"/>'
             )
-        # Small top-center visual LED indicator chevron on outer rim
+        # Small top-center visual indicator chevron on outer rim (neutral white)
         xml_lines.append(
             f'  <geom name="hoop_{h.index}_top_beacon" type="box" pos="0 0 {r + tube_r + 0.03:.4f}" '
-            f'size="0.035 0.09 0.025" rgba="0.1 1.0 0.45 1" contype="0" conaffinity="0"/>'
+            f'size="0.035 0.09 0.025" rgba="0.90 0.92 0.96 1" contype="0" conaffinity="0"/>'
         )
         xml_lines.append("</body>")
 

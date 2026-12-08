@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import collections
 import math
-from dataclasses import dataclass
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 import cv2
@@ -93,18 +92,22 @@ class DroneSensorSuite:
             p = self.imu_spec.params
             self.accel_noise = float(p.get("accel_noise_std", 0.02))
             self.gyro_noise = float(p.get("gyro_noise_std", 0.003))
+            self.accel_bias_std = float(p.get("accel_bias_std", self.accel_noise * 0.35))
+            self.gyro_bias_std = float(p.get("gyro_bias_std", self.gyro_noise * 0.35))
             self.imu_drift_rate = float(p.get("drift_rate", 0.00015))
             self.imu_rate_hz = self.imu_spec.sample_rate_hz
             imu_lat = self.imu_spec.latency_s
         else:
             self.accel_noise = fc_spec.imu_accel_noise
             self.gyro_noise = fc_spec.imu_gyro_noise
+            self.accel_bias_std = self.accel_noise * 0.35
+            self.gyro_bias_std = self.gyro_noise * 0.35
             self.imu_drift_rate = fc_spec.imu_bias_drift
             self.imu_rate_hz = min(200.0, float(fc_spec.control_rate_hz))
             imu_lat = 0.004
 
-        self.accel_bias = self.rng.normal(0.0, self.accel_noise * 0.35, size=3)
-        self.gyro_bias = self.rng.normal(0.0, self.gyro_noise * 0.35, size=3)
+        self.accel_bias = self.rng.normal(0.0, self.accel_bias_std, size=3)
+        self.gyro_bias = self.rng.normal(0.0, self.gyro_bias_std, size=3)
 
         # Barometer drift state
         if self.baro_spec is not None:
@@ -159,6 +162,9 @@ class DroneSensorSuite:
             self._lidar_dists = np.zeros(0, dtype=np.float64)
 
         self._latest_cam_rgb: List[Optional[np.ndarray]] = [None] * len(self.installed_cameras)
+        # Hide internal MuJoCo debug sites in onboard sensor camera renders
+        self._cam_scene_option = mujoco.MjvOption()
+        self._cam_scene_option.sitegroup[:] = 0
 
     @staticmethod
     def _make_barrel_maps(w: int, h: int, k1: float) -> Tuple[np.ndarray, np.ndarray]:
@@ -186,8 +192,8 @@ class DroneSensorSuite:
     def reset(self, seed: Optional[int] = None) -> None:
         if seed is not None:
             self.rng = np.random.default_rng(seed)
-        self.accel_bias = self.rng.normal(0.0, self.accel_noise * 0.35, size=3)
-        self.gyro_bias = self.rng.normal(0.0, self.gyro_noise * 0.35, size=3)
+        self.accel_bias = self.rng.normal(0.0, self.accel_bias_std, size=3)
+        self.gyro_bias = self.rng.normal(0.0, self.gyro_bias_std, size=3)
         if self.baro_spec is not None:
             self.baro_offset = float(self.rng.normal(0.0, self.baro_params.get("initial_offset_std_m", 0.12)))
         self.imu_q.reset()
@@ -273,6 +279,14 @@ class DroneSensorSuite:
                 max_r,
             )
             ranges = self._lidar_dists.copy()
+            # Re-trace any ray that clipped a child body (e.g. gripper finger) of this drone
+            if h.drone_geom_set:
+                gid_out = np.zeros(1, dtype=np.int32)
+                for r_i in range(n_rays):
+                    if int(self._lidar_gids[r_i]) in h.drone_geom_set and ranges[r_i] >= 0.0:
+                        ranges[r_i] = self._raycast_excluding_self(
+                            m, d, origin, world_dirs[r_i], max_r, h.body_id, h.drone_geom_set, gid_out
+                        )
             # Filter misses (<0) or out-of-bounds
             invalid = (ranges < min_r) | (ranges > max_r)
             ranges = np.where(invalid, max_r, ranges + self.rng.normal(0.0, noise_std, size=n_rays))
@@ -318,7 +332,9 @@ class DroneSensorSuite:
                 gid_out = np.zeros(1, dtype=np.int32)
                 for ldir in cone_dirs_local:
                     wdir = rot @ ldir
-                    dist = float(mujoco.mj_ray(m, d, origin.astype(np.float64), wdir.astype(np.float64), None, 1, h.body_id, gid_out))
+                    dist = self._raycast_excluding_self(
+                        m, d, origin, wdir, max_r, h.body_id, h.drone_geom_set, gid_out
+                    )
                     if 0.0 <= dist < best_dist:
                         best_dist = dist
 
@@ -345,18 +361,15 @@ class DroneSensorSuite:
                     w = int(params.get("width", 160))
                     h_px = int(params.get("height", 120))
                     if shared_renderer is not None:
-                        shared_renderer.update_scene(d, camera=cam_name)
+                        shared_renderer.update_scene(d, camera=cam_name, scene_option=self._cam_scene_option)
                         raw_frame = shared_renderer.render()
-                        if raw_frame.shape[1] != w or raw_frame.shape[0] != h_px:
-                            frame = cv2.resize(raw_frame, (w, h_px), interpolation=cv2.INTER_AREA)
-                        else:
-                            frame = raw_frame.copy()
+                        frame = self._crop_and_resize(raw_frame, w, h_px)
                     else:
                         renderer = self._cam_renderers[idx]
                         if renderer is None:
                             renderer = mujoco.Renderer(m, height=h_px, width=w)
                             self._cam_renderers[idx] = renderer
-                        renderer.update_scene(d, camera=cam_name)
+                        renderer.update_scene(d, camera=cam_name, scene_option=self._cam_scene_option)
                         frame = renderer.render().copy()  # uint8 (H, W, 3)
 
                     # Exposure adjustment
@@ -385,23 +398,71 @@ class DroneSensorSuite:
                     self._latest_cam_rgb[idx] = frame
                     self.cam_qs[idx].push(sim_time, frame)
 
+    @staticmethod
+    def _raycast_excluding_self(
+        m: mujoco.MjModel,
+        d: mujoco.MjData,
+        origin: np.ndarray,
+        direction: np.ndarray,
+        max_range: float,
+        body_id: int,
+        self_geoms: Any,
+        gid_out: np.ndarray,
+    ) -> float:
+        """Trace a ray past any child-body geoms belonging to this drone (e.g. gripper fingers)."""
+        cur_origin = np.asarray(origin, dtype=np.float64)
+        wdir = np.asarray(direction, dtype=np.float64)
+        accum = 0.0
+        for _ in range(4):
+            dist = float(mujoco.mj_ray(m, d, cur_origin, wdir, None, 1, body_id, gid_out))
+            if dist < 0.0:
+                return -1.0
+            total = accum + dist
+            if total > max_range:
+                return -1.0
+            if int(gid_out[0]) not in self_geoms:
+                return total
+            step_fwd = dist + 0.004
+            accum += step_fwd
+            cur_origin = cur_origin + wdir * step_fwd
+        return -1.0
+
+    @staticmethod
+    def _crop_and_resize(raw_frame: np.ndarray, target_w: int, target_h: int) -> np.ndarray:
+        """Preserve exact vertical FOV / aspect ratio when resizing from a shared renderer."""
+        src_h, src_w = raw_frame.shape[:2]
+        if src_w == target_w and src_h == target_h:
+            return raw_frame.copy()
+        target_aspect = target_w / float(target_h)
+        src_aspect = src_w / float(src_h)
+        cropped = raw_frame
+        if abs(src_aspect - target_aspect) > 0.02:
+            if src_aspect > target_aspect:
+                new_w = max(1, int(round(src_h * target_aspect)))
+                x0 = (src_w - new_w) // 2
+                cropped = raw_frame[:, x0 : x0 + new_w]
+            else:
+                new_h = max(1, int(round(src_w / target_aspect)))
+                y0 = (src_h - new_h) // 2
+                cropped = raw_frame[y0 : y0 + new_h, :]
+        return cv2.resize(cropped, (target_w, target_h), interpolation=cv2.INTER_AREA)
+
     def _read_gripper_feedback(self) -> Optional[Dict[str, Any]]:
         """Return ONLY permitted hardware-level tactile/servo gripper feedback (zero object IDs)."""
         h = self.handle
         if h.gripper_left_joint_qpos_adr < 0 or not self.config.gripper_id:
             return None
         d = self.world.data
-        m = self.world.model
         half_l = float(d.qpos[h.gripper_left_joint_qpos_adr])
         half_r = float(d.qpos[h.gripper_right_joint_qpos_adr])
         width_m = half_l + half_r
 
         # Check tactile contact on left and right finger pads (never reveal what geom was touched!)
-        left_pad = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"{h.prefix}grip_left_pad")
-        right_pad = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_GEOM, f"{h.prefix}grip_right_pad")
+        left_pad = h.grip_left_pad_id
+        right_pad = h.grip_right_pad_id
         left_hit = False
         right_hit = False
-        drone_set = set(h.drone_geom_ids)
+        drone_set = h.drone_geom_set
         for ci in range(d.ncon):
             con = d.contact[ci]
             g1, g2 = int(con.geom1), int(con.geom2)

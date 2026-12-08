@@ -1,0 +1,38 @@
+app = "dronesim-flight-lab"
+primary_region = "lhr"
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  DRONESIM_HOST = "0.0.0.0"
+  DRONESIM_PORT = "8080"
+  DRONESIM_DB_PATH = "/data/hackathon.db"
+  DRONESIM_TRUST_PROXY = "true"
+  DRONESIM_CORS_ORIGINS = "*"
+  DRONESIM_RENDER_WIDTH = "1280"
+  DRONESIM_RENDER_HEIGHT = "720"
+  DRONESIM_FPS = "20"
+  MUJOCO_GL = "osmesa"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "stop"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "30s"
+    timeout = "5s"
+    grace_period = "15s"
+    method = "GET"
+    path = "/api/health"
+
+[[mounts]]
+  source = "dronesim_data"
+  destination = "/data"
+
+[[vm]]
+  size = "shared-cpu-2x"
+  memory = "2gb"

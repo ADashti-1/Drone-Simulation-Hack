@@ -2,8 +2,9 @@
 window.SimController = (function () {
   const VIEW_LABELS = {
     third_person: "3rd-Person Orbit",
-    drone_fpv: "Front Camera",
-    drone_fpv_secondary: "Secondary Camera",
+    drone_fpv: "Front Camera (HD)",
+    drone_fpv_secondary: "Secondary Camera (HD)",
+    drone_fpv_sensor: "Raw CV Sensor",
     lidar: "360° LiDAR",
     top_down: "Top-Down Lab",
   };
@@ -45,6 +46,8 @@ window.SimController = (function () {
       this._frameCount = 0;
       this._fpsTimer = 0;
       this._fps = 0;
+      this._renderRes = null;
+      this._touchPinchDist = null;
     }
 
     resetForRoomSwitch() {
@@ -85,16 +88,70 @@ window.SimController = (function () {
         window.ApiClient.sendOrbit(this.orbitState);
       };
 
+      const touchDist = (t) => Math.hypot(t[0].clientX - t[1].clientX, t[0].clientY - t[1].clientY);
+      const onTouchStart = (e) => {
+        if (this.app.simViewMode !== "third_person") return;
+        if (e.touches.length === 1) {
+          this.orbitState.dragging = true;
+          this.orbitState.lx = e.touches[0].clientX;
+          this.orbitState.ly = e.touches[0].clientY;
+          this._touchPinchDist = null;
+        } else if (e.touches.length === 2) {
+          this.orbitState.dragging = false;
+          this._touchPinchDist = touchDist(e.touches);
+        }
+      };
+      const onTouchMove = (e) => {
+        if (this.app.simViewMode !== "third_person") return;
+        if (e.touches.length === 1 && this.orbitState.dragging) {
+          e.preventDefault();
+          const t = e.touches[0];
+          this.orbitState.azimuth = (this.orbitState.azimuth - (t.clientX - this.orbitState.lx) * 0.55 + 360) % 360;
+          this.orbitState.elevation = Math.max(-85, Math.min(-5, this.orbitState.elevation - (t.clientY - this.orbitState.ly) * 0.45));
+          this.orbitState.lx = t.clientX;
+          this.orbitState.ly = t.clientY;
+          window.ApiClient.sendOrbit(this.orbitState);
+        } else if (e.touches.length === 2 && this._touchPinchDist) {
+          e.preventDefault();
+          const d = touchDist(e.touches);
+          if (d > 5) {
+            const ratio = this._touchPinchDist / d;
+            this.orbitState.distance = Math.max(1.2, Math.min(16, this.orbitState.distance * ratio));
+            this._touchPinchDist = d;
+            window.ApiClient.sendOrbit(this.orbitState);
+          }
+        }
+      };
+      const onTouchEnd = () => {
+        this.orbitState.dragging = false;
+        this._touchPinchDist = null;
+      };
+
+      const onFsChange = () => {
+        const fsBtn = document.getElementById("sim-fullscreen-btn");
+        if (fsBtn) {
+          fsBtn.textContent = document.fullscreenElement === vp ? "Exit Fullscreen" : "Fullscreen";
+        }
+      };
+
       vp.addEventListener("mousedown", onMouseDown);
       window.addEventListener("mouseup", onMouseUp);
       window.addEventListener("mousemove", onMouseMove);
       vp.addEventListener("wheel", onWheel, { passive: false });
+      vp.addEventListener("touchstart", onTouchStart, { passive: true });
+      vp.addEventListener("touchmove", onTouchMove, { passive: false });
+      vp.addEventListener("touchend", onTouchEnd);
+      document.addEventListener("fullscreenchange", onFsChange);
 
       this._boundCleanup.push(() => {
         vp.removeEventListener("mousedown", onMouseDown);
         window.removeEventListener("mouseup", onMouseUp);
         window.removeEventListener("mousemove", onMouseMove);
         vp.removeEventListener("wheel", onWheel);
+        vp.removeEventListener("touchstart", onTouchStart);
+        vp.removeEventListener("touchmove", onTouchMove);
+        vp.removeEventListener("touchend", onTouchEnd);
+        document.removeEventListener("fullscreenchange", onFsChange);
       });
 
       const slider = document.getElementById("replay-slider");
@@ -170,7 +227,29 @@ window.SimController = (function () {
       }
     }
 
-    onFrame() {
+    setResolutionPreset(presetId) {
+      window.ApiClient.setStreamPreset(presetId);
+      const sel = document.getElementById("sim-res-select");
+      if (sel && sel.value !== presetId) sel.value = presetId;
+      const cfg = window.ApiClient.getStreamPresetConfig();
+      this._renderRes = `${cfg.width}x${cfg.height}`;
+      this.patchAll();
+    }
+
+    toggleFullscreen() {
+      const vp = document.getElementById("sim-viewport");
+      if (!vp) return;
+      if (document.fullscreenElement === vp) {
+        document.exitFullscreen().catch(() => {});
+      } else if (vp.requestFullscreen) {
+        vp.requestFullscreen().catch(() => {});
+      }
+    }
+
+    onFrame(frameMsg) {
+      if (frameMsg && frameMsg.render_width && frameMsg.render_height) {
+        this._renderRes = `${frameMsg.render_width}x${frameMsg.render_height}`;
+      }
       const now = performance.now();
       this._frameCount += 1;
       if (!this._fpsTimer) this._fpsTimer = now;
@@ -267,8 +346,10 @@ window.SimController = (function () {
       const hudCam = document.getElementById("hud-camera-label");
       if (hudCam) {
         const dLabel = d.name || this.focusDroneId || "No drone";
+        const cfg = window.ApiClient.getStreamPresetConfig();
+        const resLabel = vm === "lidar" ? "" : ` · ${this._renderRes || `${cfg.width}x${cfg.height}`}`;
         const fpsLabel = this._fps > 0 ? ` · ${this._fps} fps` : "";
-        hudCam.textContent = `${dLabel} · ${VIEW_LABELS[vm] || vm}${fpsLabel}`;
+        hudCam.textContent = `${dLabel} · ${VIEW_LABELS[vm] || vm}${resLabel}${fpsLabel}`;
       }
 
       // 4. Replay slider (guarded while user scrubs)

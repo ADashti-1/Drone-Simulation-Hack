@@ -166,9 +166,11 @@ window.ViewsSim = {
       ["third_person", "3rd-Person Orbit"],
       ["drone_fpv", "Front Camera"],
       ["drone_fpv_secondary", "Secondary Cam"],
+      ["drone_fpv_sensor", "Raw CV"],
       ["lidar", "360° LiDAR"],
       ["top_down", "Top-Down"],
     ];
+    const activePreset = (window.ApiClient && window.ApiClient.streamPreset) || "720p";
 
     return `
       <div class="stack">
@@ -207,14 +209,25 @@ window.ViewsSim = {
         <div class="grid-sim">
           <!-- Left: Viewport + View Switcher + Replay -->
           <div class="panel stack-sm">
-            <div class="row-between">
-              <div class="row">
+            <div class="row-between sim-vp-toolbar">
+              <div class="row" style="flex-wrap:wrap">
                 ${viewButtons.map(([k, lbl]) => `
                   <button type="button" class="btn btn-sm ${vm === k ? "btn-primary" : "btn-outline"}"
                           data-sim-view="${k}" aria-pressed="${vm === k}" onclick="SimController.setViewMode('${k}')">${lbl}</button>
                 `).join("")}
               </div>
-              <span id="sim-orbit-hint" class="mono text-muted-xs">Drag viewport to orbit · Scroll to zoom</span>
+              <div class="row">
+                <select id="sim-res-select" class="input input-select-xs mono" aria-label="Stream resolution" title="Video stream resolution"
+                        onchange="SimController.setResolutionPreset(this.value)">
+                  <option value="540p" ${activePreset === "540p" ? "selected" : ""}>540p</option>
+                  <option value="720p" ${activePreset === "720p" ? "selected" : ""}>720p HD</option>
+                  <option value="1080p" ${activePreset === "1080p" ? "selected" : ""}>1080p FHD</option>
+                </select>
+                <button id="sim-fullscreen-btn" type="button" class="btn btn-sm btn-outline" onclick="SimController.toggleFullscreen()">Fullscreen</button>
+              </div>
+            </div>
+            <div class="row-between">
+              <span id="sim-orbit-hint" class="mono text-muted-xs">Drag viewport to orbit · Scroll or pinch to zoom</span>
             </div>
 
             <div class="sim-viewport-wrap" id="sim-viewport">
@@ -342,7 +355,10 @@ window.ViewsSim = {
                 <div class="kpi-label">Invite Code</div>
                 <div class="mono invite-code">${app.esc(team.invite_code)}</div>
               </div>
-              <button type="button" class="btn btn-sm btn-outline" data-copy-code="${app.esc(team.invite_code)}">Copy Code</button>
+              <div class="row">
+                <button type="button" class="btn btn-sm btn-outline" data-copy-code="${app.esc(team.invite_code)}">Copy Code</button>
+                <button type="button" class="btn btn-sm btn-primary" data-copy-invite-link="${app.esc(team.invite_code)}">Copy Invite Link</button>
+              </div>
             </div>
             <div class="kpi-label">Members (${team.members.length})</div>
             <div class="stack-xs">

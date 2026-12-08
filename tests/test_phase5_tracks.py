@@ -61,6 +61,23 @@ class TestPhase5Tracks(unittest.TestCase):
                 f"Autonomous Track A script should pass at least 1 hoop via vision! Score events: {sess.scorer.state.events}",
             )
             self.assertGreater(sess.scorer.state.total_score, 100.0)
+
+            # Verify native HD 720p/1080p rendering and raw CV sensor feed
+            import base64
+            import cv2
+            hd_b64 = sess.render_view_jpeg_b64("third_person", 1280, 720, jpeg_quality=85)
+            fhd_b64 = sess.render_view_jpeg_b64("drone_fpv", 1920, 1080, jpeg_quality=86)
+            raw_b64 = sess.render_view_jpeg_b64("drone_fpv_sensor", 1280, 720, jpeg_quality=84)
+            for label, b64_img, exp_w, exp_h in (
+                ("720p", hd_b64, 1280, 720),
+                ("1080p", fhd_b64, 1920, 1080),
+                ("raw_cv", raw_b64, 1280, 720),
+            ):
+                self.assertIsNotNone(b64_img, label)
+                arr = np.frombuffer(base64.b64decode(b64_img), dtype=np.uint8)
+                decoded = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                self.assertIsNotNone(decoded, label)
+                self.assertEqual((decoded.shape[1], decoded.shape[0]), (exp_w, exp_h), label)
         finally:
             sess.close()
 

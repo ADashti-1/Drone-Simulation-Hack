@@ -233,3 +233,8 @@ data/*.sqlite3
 !frontend/vendor/
 !frontend/vendor/**
 
+# Firebase Hosting build output & cache
+dist-web/
+.firebase/
+
+

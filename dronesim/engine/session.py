@@ -74,7 +74,7 @@ class SimulationSession:
         self._motor_cmds: Dict[str, np.ndarray] = {}
         self._gripper_cmds: Dict[str, float] = {}
         self._last_observations: Dict[str, Dict[str, Any]] = {}
-        self._main_renderer: Optional[mujoco.Renderer] = None
+        self._main_renderers: Dict[Tuple[int, int], mujoco.Renderer] = {}
         self._cam_renderer: Optional[mujoco.Renderer] = None
         self._view_scene_option = mujoco.MjvOption()
         self._view_scene_option.sitegroup[:] = 0
@@ -146,14 +146,18 @@ class SimulationSession:
         for s in self.sensors.values():
             s.close()
         self.sensors.clear()
-        for attr in ("_main_renderer", "_cam_renderer"):
-            rend = getattr(self, attr, None)
-            if rend is not None:
-                try:
-                    rend.close()
-                except Exception:
-                    pass
-                setattr(self, attr, None)
+        for rend in self._main_renderers.values():
+            try:
+                rend.close()
+            except Exception:
+                pass
+        self._main_renderers.clear()
+        if self._cam_renderer is not None:
+            try:
+                self._cam_renderer.close()
+            except Exception:
+                pass
+            self._cam_renderer = None
 
     def close(self) -> None:
         with self._lock:
@@ -423,20 +427,47 @@ class SimulationSession:
             if focus_drone_id and self.world and focus_drone_id in self.world.drones:
                 self.focus_drone_id = focus_drone_id
 
+    def _get_main_renderer(self, width: int, height: int) -> Tuple[mujoco.Renderer, int, int]:
+        """Return a cached native-resolution MuJoCo renderer clamped to model offscreen buffer bounds."""
+        assert self.world is not None
+        max_w = max(320, int(self.world.model.vis.global_.offwidth) or 1280)
+        max_h = max(180, int(self.world.model.vis.global_.offheight) or 720)
+        rw = max(320, min(max_w, int(width))) & ~1
+        rh = max(180, min(max_h, int(height))) & ~1
+        key = (rw, rh)
+        rend = self._main_renderers.get(key)
+        if rend is None:
+            # Cap cached offscreen framebuffers to keep GPU/EGL memory bounded across client presets
+            if len(self._main_renderers) >= 4:
+                oldest_key = next(iter(self._main_renderers))
+                old_rend = self._main_renderers.pop(oldest_key)
+                try:
+                    old_rend.close()
+                except Exception:
+                    pass
+            rend = mujoco.Renderer(self.world.model, height=rh, width=rw)
+            self._main_renderers[key] = rend
+        return rend, rw, rh
+
     def render_view_jpeg_b64(
         self,
         view_mode: str = "third_person",
-        width: int = 640,
-        height: int = 380,
+        width: int = 1280,
+        height: int = 720,
         focus_drone_id: Optional[str] = None,
         azimuth: Optional[float] = None,
         elevation: Optional[float] = None,
         distance: Optional[float] = None,
-        jpeg_quality: int = 76,
+        jpeg_quality: int = 84,
     ) -> Optional[str]:
-        """Render requested view mode as base64 JPEG without mutating shared camera state.
+        """Render requested view mode at native resolution as base64 JPEG without mutating shared camera state.
 
-        Supported view modes: 'third_person', 'drone_fpv', 'drone_fpv_secondary', 'top_down'.
+        Supported view modes:
+          - 'third_person': free orbit spectator camera
+          - 'drone_fpv': crisp HD feed from the drone's primary onboard camera
+          - 'drone_fpv_secondary': crisp HD feed from the drone's secondary onboard camera
+          - 'drone_fpv_sensor': raw noisy/distorted onboard CV sensor frame (exact pixels seen by autonomy)
+          - 'top_down': overhead arena camera
         """
         with self._lock:
             if self.world is None:
@@ -448,28 +479,35 @@ class SimulationSession:
                 else self.focus_drone_id
             )
             quality = max(30, min(95, int(jpeg_quality)))
+            req_w = max(320, min(1920, int(width)))
+            req_h = max(180, min(1080, int(height)))
 
-            if view_mode in ("drone_fpv", "drone_fpv_secondary"):
-                cam_idx = 1 if view_mode == "drone_fpv_secondary" else 0
+            if view_mode == "drone_fpv_sensor":
                 suite = self.sensors.get(target_did) or next(iter(self.sensors.values()), None)
                 if suite is not None:
-                    frame = suite.get_latest_camera_frame(cam_idx)
-                    if frame is None and cam_idx > 0:
-                        frame = suite.get_latest_camera_frame(0)
+                    frame = suite.get_latest_camera_frame(0)
                     if frame is not None:
-                        disp = cv2.resize(frame, (width, height), interpolation=cv2.INTER_NEAREST)
-                        bgr = cv2.cvtColor(disp, cv2.COLOR_RGB2BGR)
-                        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), max(quality, 78)])
+                        # Letterbox the 4:3 noisy CV feed into the target viewport without stretching
+                        src_h, src_w = frame.shape[:2]
+                        scale = min(req_w / float(src_w), req_h / float(src_h))
+                        out_w = max(1, int(round(src_w * scale)))
+                        out_h = max(1, int(round(src_h * scale)))
+                        scaled = cv2.resize(frame, (out_w, out_h), interpolation=cv2.INTER_NEAREST)
+                        canvas = np.zeros((req_h, req_w, 3), dtype=np.uint8)
+                        y0 = (req_h - out_h) // 2
+                        x0 = (req_w - out_w) // 2
+                        canvas[y0 : y0 + out_h, x0 : x0 + out_w] = scaled
+                        bgr = cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
+                        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), max(quality, 82)])
                         return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
 
-            if self._main_renderer is None:
-                self._main_renderer = mujoco.Renderer(self.world.model, height=380, width=640)
+            renderer, rw, rh = self._get_main_renderer(req_w, req_h)
 
             if view_mode == "top_down":
-                self._main_renderer.update_scene(
+                renderer.update_scene(
                     self.world.data, camera="cam_topdown", scene_option=self._view_scene_option
                 )
-            elif view_mode in ("drone_fpv", "drone_fpv_secondary"):
+            elif view_mode in ("drone_fpv", "drone_fpv_secondary", "drone_fpv_sensor"):
                 handle = self.world.drones.get(target_did) or next(iter(self.world.drones.values()))
                 if view_mode == "drone_fpv_secondary" and len(handle.camera_names) > 1:
                     cam_name = handle.camera_names[1]
@@ -477,7 +515,7 @@ class SimulationSession:
                     cam_name = handle.camera_names[0]
                 else:
                     cam_name = f"{handle.prefix}chase_fpv"
-                self._main_renderer.update_scene(
+                renderer.update_scene(
                     self.world.data, camera=cam_name, scene_option=self._view_scene_option
                 )
             else:
@@ -489,13 +527,13 @@ class SimulationSession:
                 cam.distance = float(np.clip(distance, 1.0, 18.0)) if distance is not None else self.orbit_distance
                 cam.azimuth = (float(azimuth) % 360.0) if azimuth is not None else self.orbit_azimuth
                 cam.elevation = float(np.clip(elevation, -85.0, -4.0)) if elevation is not None else self.orbit_elevation
-                self._main_renderer.update_scene(
+                renderer.update_scene(
                     self.world.data, camera=cam, scene_option=self._view_scene_option
                 )
 
-            rgb = self._main_renderer.render()
-            if rgb.shape[1] != width or rgb.shape[0] != height:
-                rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
+            rgb = renderer.render()
+            if rgb.shape[1] != req_w or rgb.shape[0] != req_h:
+                rgb = cv2.resize(rgb, (req_w, req_h), interpolation=cv2.INTER_AREA)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
             ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
             return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None

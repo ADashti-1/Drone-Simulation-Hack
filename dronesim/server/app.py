@@ -18,7 +18,7 @@ from ..competition.database import HackathonDatabase
 from ..hardware.catalog import serialize_catalog
 from ..hardware.config import DroneConfig, build_standard_wiring
 from ..hardware.validator import validate_drone_config
-from .config import SERVER_VERSION, ServerConfig
+from .config import MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH, SERVER_VERSION, ServerConfig
 from .middleware import (
     make_cors_middleware,
     make_json_error_middleware,
@@ -248,6 +248,9 @@ def create_app(
         db,
         enable_camera_render=cfg.enable_camera_render,
         stream_fps=cfg.stream_fps,
+        render_width=cfg.render_width,
+        render_height=cfg.render_height,
+        jpeg_quality=cfg.jpeg_quality,
         max_rooms=cfg.max_rooms,
         room_idle_ttl_s=cfg.room_idle_ttl_s,
     )
@@ -348,6 +351,11 @@ def create_app(
             "camera_render": rm.enable_camera_render,
             "max_code_bytes": cfg.max_code_bytes,
             "default_stream_fps": rm.stream_fps,
+            "default_render_width": rm.render_width,
+            "default_render_height": rm.render_height,
+            "default_jpeg_quality": rm.jpeg_quality,
+            "max_render_width": MAX_RENDER_WIDTH,
+            "max_render_height": MAX_RENDER_HEIGHT,
             "track": rm.settings.track,
             "permitted_libraries": list(rm.settings.permitted_libraries),
         })
@@ -659,6 +667,18 @@ def create_app(
         initial_view = req.query.get("view", "third_person")
         if initial_view not in VALID_VIEW_MODES:
             initial_view = "third_person"
+        req_width = rm.render_width
+        req_height = rm.render_height
+        req_quality = rm.jpeg_quality
+        try:
+            if req.query.get("width"):
+                req_width = _int_range(req.query.get("width"), "width", 320, MAX_RENDER_WIDTH) & ~1
+            if req.query.get("height"):
+                req_height = _int_range(req.query.get("height"), "height", 180, MAX_RENDER_HEIGHT) & ~1
+            if req.query.get("quality"):
+                req_quality = _int_range(req.query.get("quality"), "quality", 40, 95)
+        except ValueError:
+            pass
 
         used_first_frame_auth = False
         user: Optional[Dict[str, Any]] = None
@@ -707,6 +727,15 @@ def create_app(
             req_view = str(auth_data.get("view_mode", initial_view))
             if req_view in VALID_VIEW_MODES:
                 initial_view = req_view
+            try:
+                if auth_data.get("width") is not None:
+                    req_width = _int_range(auth_data.get("width"), "width", 320, MAX_RENDER_WIDTH) & ~1
+                if auth_data.get("height") is not None:
+                    req_height = _int_range(auth_data.get("height"), "height", 180, MAX_RENDER_HEIGHT) & ~1
+                if auth_data.get("quality") is not None:
+                    req_quality = _int_range(auth_data.get("quality"), "quality", 40, 95)
+            except ValueError:
+                pass
 
             user = db.get_user_by_token(token)
             if not user:
@@ -744,6 +773,9 @@ def create_app(
             view_mode=initial_view,
             focus_drone_id=room.session.focus_drone_id,
             stream_fps=rm.stream_fps,
+            jpeg_quality=req_quality,
+            render_width=req_width,
+            render_height=req_height,
         )
 
         # Send auth_ok (for first-frame auth) and immediate initial frame before subscribing to tick broadcasts
@@ -827,7 +859,12 @@ def create_app(
                             if "fps" in data and data["fps"] is not None:
                                 client.stream_fps = min(rm.stream_fps, _finite_float(data["fps"], "fps", 1.0, 30.0))
                             if "quality" in data and data["quality"] is not None:
-                                client.jpeg_quality = _int_range(data["quality"], "quality", 35, 92)
+                                client.jpeg_quality = _int_range(data["quality"], "quality", 40, 95)
+                            if "width" in data and data["width"] is not None:
+                                client.render_width = _int_range(data["width"], "width", 320, MAX_RENDER_WIDTH) & ~1
+                            if "height" in data and data["height"] is not None:
+                                client.render_height = _int_range(data["height"], "height", 180, MAX_RENDER_HEIGHT) & ~1
+                            client.dirty = True
                         except ValueError as exc:
                             client.enqueue_control({"type": "error", "code": "invalid_stream", "message": str(exc)})
                     elif mtype == "sim_control":
@@ -947,7 +984,7 @@ def create_app(
         except RuntimeError as exc:
             return web.json_response({"error": str(exc)}, status=503)
         frame_b64 = (
-            await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 480, 280)
+            await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 960, 540)
             if rm.enable_camera_render
             else None
         )
@@ -1011,6 +1048,13 @@ def create_app(
     # ------------------------------------------------------------------
     # FRONTEND STATIC FILES
     # ------------------------------------------------------------------
+    async def _frontend_file(filename: str, content_type: Optional[str] = None) -> web.StreamResponse:
+        fpath = os.path.join(FRONTEND_DIR, filename)
+        if os.path.isfile(fpath):
+            headers = {"Content-Type": content_type} if content_type else None
+            return web.FileResponse(fpath, headers=headers)
+        return web.Response(status=404, text="Not found")
+
     async def index_page(_req: web.Request) -> web.StreamResponse:
         index_path = os.path.join(FRONTEND_DIR, "index.html")
         if os.path.exists(index_path):
@@ -1021,6 +1065,9 @@ def create_app(
         ico_path = os.path.join(FRONTEND_DIR, "favicon.ico")
         if os.path.exists(ico_path):
             return web.FileResponse(ico_path)
+        svg_path = os.path.join(FRONTEND_DIR, "icon.svg")
+        if os.path.exists(svg_path):
+            return web.FileResponse(svg_path, headers={"Content-Type": "image/svg+xml"})
         return web.Response(status=204)
 
     # Routes
@@ -1063,8 +1110,31 @@ def create_app(
     app.router.add_get("/api/leaderboard", leaderboard_ep)
 
     app.router.add_get("/", index_page)
+    app.router.add_get("/index.html", index_page)
     app.router.add_get("/favicon.ico", favicon)
+    def _make_frontend_handler(filename: str, content_type: Optional[str] = None):
+        async def _handler(_req: web.Request) -> web.StreamResponse:
+            return await _frontend_file(filename, content_type)
+        return _handler
+
+    for fname, ctype in (
+        ("manifest.json", "application/manifest+json"),
+        ("sw.js", "application/javascript"),
+        ("app-config.json", "application/json"),
+        ("icon.svg", "image/svg+xml"),
+        ("icon-192.png", "image/png"),
+        ("icon-512.png", "image/png"),
+        ("apple-touch-icon.png", "image/png"),
+    ):
+        app.router.add_get(f"/{fname}", _make_frontend_handler(fname, ctype))
+
     if os.path.isdir(FRONTEND_DIR):
+        # Root-mounted asset directories match Firebase Hosting / static CDN layout identically
+        for sub in ("css", "js", "vendor"):
+            sub_dir = os.path.join(FRONTEND_DIR, sub)
+            if os.path.isdir(sub_dir):
+                app.router.add_static(f"/{sub}", sub_dir, show_index=False, follow_symlinks=False)
+        # Keep /static alias for backwards compatibility
         app.router.add_static("/static", FRONTEND_DIR, show_index=False, follow_symlinks=False)
 
     return app

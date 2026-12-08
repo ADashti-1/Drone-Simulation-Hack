@@ -1,0 +1,4 @@
+{$DOMAIN::80} {
+	encode gzip
+	reverse_proxy dronesim:8080
+}

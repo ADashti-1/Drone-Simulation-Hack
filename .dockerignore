@@ -1,0 +1,13 @@
+.git
+.gitignore
+.venv
+__pycache__
+*.pyc
+*.pyo
+.firebase
+dist-web
+data/*.db
+data/*.db-wal
+data/*.db-shm
+tests
+*.log

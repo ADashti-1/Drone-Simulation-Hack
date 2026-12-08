@@ -69,7 +69,10 @@ When `$PORT` is injected by a container/PaaS platform, `run_server.py` automatic
 | `--no-render` | `DRONESIM_ENABLE_RENDER=false` | `false` | Disable MuJoCo camera rendering |
 | `--cors-origins` | `DRONESIM_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--trust-proxy` | `DRONESIM_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` behind a reverse proxy |
-| `--fps` | `DRONESIM_FPS` | `15` | Maximum WebSocket stream FPS (`2`–`30`) |
+| `--fps` | `DRONESIM_FPS` | `20` | Maximum WebSocket stream FPS (`2`–`30`) |
+| `--render-width` | `DRONESIM_RENDER_WIDTH` | `1280` | Default MuJoCo stream width in pixels (`320`–`1920`) |
+| `--render-height` | `DRONESIM_RENDER_HEIGHT` | `720` | Default MuJoCo stream height in pixels (`180`–`1080`) |
+| `--jpeg-quality` | `DRONESIM_JPEG_QUALITY` | `84` | Default JPEG stream quality (`40`–`95`) |
 | `--max-rooms` | `DRONESIM_MAX_ROOMS` | `32` | Maximum concurrent active team rooms |
 | `--room-idle-ttl` | `DRONESIM_ROOM_IDLE_TTL_S` | `900` | Seconds before idle rooms with 0 viewers are closed |
 | `--ssl-cert`, `--ssl-key` | `DRONESIM_SSL_CERT`, `DRONESIM_SSL_KEY` | unset | Optional direct TLS certificate and key (PEM) |
@@ -81,6 +84,24 @@ When `$PORT` is injected by a container/PaaS platform, `run_server.py` automatic
 ### Reverse Proxy (Nginx / Caddy)
 
 Forward HTTP and WebSocket upgrades (`Upgrade` / `Connection: upgrade`) to the backend port and start the server with `--trust-proxy`. The frontend also supports connecting to a remote server via the topbar/login server selector or `?server=https://sim.example.com`.
+
+### Firebase Hosting PWA + Cloud / Docker Deployment
+
+DroneSim ships as an installable Progressive Web App (`manifest.json`, `sw.js`, icons, deep-link routing, and shareable `?join=CODE#team` links) that can be hosted on **Firebase Hosting** while connecting to any HTTPS/WSS MuJoCo backend:
+
+- **Firebase Hosting + Live Tunnel (from your GPU machine):**
+  ```bash
+  ./scripts/expose_and_deploy.sh http://127.0.0.1:8080
+  ```
+- **Firebase Hosting + Permanent Cloud Backend (Cloud Run / Render / Fly.io / VPS):**
+  ```bash
+  ./scripts/deploy_firebase.sh https://your-backend.example.com
+  ```
+- **Docker + Automatic HTTPS (Caddy):**
+  ```bash
+  DRONESIM_HOST_PASSWORD="strong-password" DRONESIM_DOMAIN="sim.example.com" docker compose up -d --build
+  ```
+- **Render / Fly.io:** One-click blueprints are included in `render.yaml` and `fly.toml` backed by `Dockerfile` (headless Mesa OSMesa/EGL).
 
 ---
 

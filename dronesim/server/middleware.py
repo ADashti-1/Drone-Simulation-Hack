@@ -89,12 +89,16 @@ def make_security_cache_middleware():
         resp.headers.setdefault("Referrer-Policy", "same-origin")
 
         path = request.path
-        if path.startswith("/api/"):
+        if path.startswith("/api/") or path == "/app-config.json":
             resp.headers.setdefault("Cache-Control", "no-store")
-        elif path.startswith("/static/vendor/"):
+        elif path.startswith("/static/vendor/") or path.startswith("/vendor/"):
             resp.headers.setdefault("Cache-Control", "public, max-age=86400")
-        elif path in ("/", "/index.html") or path.startswith("/static/"):
+        elif path in ("/icon.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png", "/favicon.ico"):
+            resp.headers.setdefault("Cache-Control", "public, max-age=86400")
+        elif path in ("/", "/index.html", "/sw.js", "/manifest.json") or path.startswith(("/static/", "/css/", "/js/")):
             resp.headers.setdefault("Cache-Control", "no-cache")
+        if path == "/sw.js":
+            resp.headers.setdefault("Service-Worker-Allowed", "/")
         return resp
 
     return security_cache_middleware

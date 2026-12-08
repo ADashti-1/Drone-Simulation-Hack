@@ -25,7 +25,7 @@ from ..hardware.config import (
 logger = logging.getLogger("dronesim.rooms")
 
 EXAMPLES_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "examples"))
-VALID_VIEW_MODES = frozenset({"third_person", "drone_fpv", "drone_fpv_secondary", "top_down", "lidar"})
+VALID_VIEW_MODES = frozenset({"third_person", "drone_fpv", "drone_fpv_secondary", "drone_fpv_sensor", "top_down", "lidar"})
 # Neutral/cool palette that does not trigger Track A orange hoop or Track B bright-green drop-zone detectors
 FINAL_ARENA_PALETTE = ("#3b82f6", "#6366f1", "#0ea5e9", "#a855f7", "#14b8a6", "#94a3b8")
 
@@ -55,8 +55,10 @@ class ConnectedClient:
         role: str,
         view_mode: str = "third_person",
         focus_drone_id: Optional[str] = None,
-        stream_fps: float = 15.0,
-        jpeg_quality: int = 76,
+        stream_fps: float = 20.0,
+        jpeg_quality: int = 84,
+        render_width: int = 1280,
+        render_height: int = 720,
     ) -> None:
         self.ws = ws
         self.token = token
@@ -68,8 +70,10 @@ class ConnectedClient:
         self.orbit_azimuth: float = 135.0
         self.orbit_elevation: float = -24.0
         self.orbit_distance: float = 4.2
-        self.stream_fps: float = max(1.0, min(20.0, float(stream_fps)))
-        self.jpeg_quality: int = max(35, min(92, int(jpeg_quality)))
+        self.stream_fps: float = max(1.0, min(30.0, float(stream_fps)))
+        self.jpeg_quality: int = max(40, min(95, int(jpeg_quality)))
+        self.render_width: int = max(320, min(1920, int(render_width))) & ~1
+        self.render_height: int = max(180, min(1080, int(render_height))) & ~1
         self.last_sent_ts: float = 0.0
         self.dirty: bool = True
 
@@ -182,13 +186,19 @@ class RoomManager:
         self,
         db: HackathonDatabase,
         enable_camera_render: bool = True,
-        stream_fps: float = 15.0,
+        stream_fps: float = 20.0,
+        render_width: int = 1280,
+        render_height: int = 720,
+        jpeg_quality: int = 84,
         max_rooms: int = 32,
         room_idle_ttl_s: float = 900.0,
     ) -> None:
         self.db = db
         self.enable_camera_render = enable_camera_render
         self.stream_fps = max(2.0, min(30.0, float(stream_fps)))
+        self.render_width = max(320, min(1920, int(render_width))) & ~1
+        self.render_height = max(180, min(1080, int(render_height))) & ~1
+        self.jpeg_quality = max(40, min(95, int(jpeg_quality)))
         self.max_rooms = max(1, int(max_rooms))
         self.room_idle_ttl_s = max(30.0, float(room_idle_ttl_s))
 
@@ -543,9 +553,9 @@ class RoomManager:
         azimuth: float,
         elevation: float,
         distance: float,
-        jpeg_quality: int = 76,
-        width: int = 640,
-        height: int = 380,
+        jpeg_quality: int = 84,
+        width: int = 1280,
+        height: int = 720,
     ) -> Optional[str]:
         """Render a frame with per-client camera/focus overrides (compatible pre- and post-merge)."""
         if not self.enable_camera_render or view_mode == "lidar":
@@ -599,6 +609,8 @@ class RoomManager:
             client.orbit_elevation,
             client.orbit_distance,
             client.jpeg_quality,
+            client.render_width,
+            client.render_height,
         )
         tel = await self.run_in_gl(room.session.get_telemetry, client.role == "host")
         client.dirty = False
@@ -610,6 +622,8 @@ class RoomManager:
             "is_final_arena": room.is_final_arena,
             "view_mode": client.view_mode,
             "focus_drone_id": focus,
+            "render_width": client.render_width,
+            "render_height": client.render_height,
             "frame_b64": frame_b64,
             "telemetry": tel,
             "viewers": viewers,
@@ -681,8 +695,8 @@ class RoomManager:
         due_clients: List[ConnectedClient],
         now_mono: float,
     ) -> None:
-        # Deduplicate camera renders across clients sharing the same view/focus/orbit/quality
-        render_keys: Dict[Tuple[Any, ...], Tuple[str, Optional[str], float, float, float, int]] = {}
+        # Deduplicate camera renders across clients sharing the same view/focus/orbit/resolution/quality
+        render_keys: Dict[Tuple[Any, ...], Tuple[str, Optional[str], float, float, float, int, int, int]] = {}
         client_keys: Dict[ConnectedClient, Tuple[Any, ...]] = {}
 
         for client in due_clients:
@@ -695,11 +709,13 @@ class RoomManager:
                     round(client.orbit_elevation, 1),
                     round(client.orbit_distance, 2),
                     client.jpeg_quality,
+                    client.render_width,
+                    client.render_height,
                 )
-            elif client.view_mode in ("drone_fpv", "drone_fpv_secondary"):
-                key = (client.view_mode, focus, client.jpeg_quality)
+            elif client.view_mode in ("drone_fpv", "drone_fpv_secondary", "drone_fpv_sensor"):
+                key = (client.view_mode, focus, client.jpeg_quality, client.render_width, client.render_height)
             elif client.view_mode == "top_down":
-                key = (client.view_mode, client.jpeg_quality)
+                key = (client.view_mode, client.jpeg_quality, client.render_width, client.render_height)
             else:
                 key = ("lidar",)
             client_keys[client] = key
@@ -711,11 +727,13 @@ class RoomManager:
                     client.orbit_elevation,
                     client.orbit_distance,
                     client.jpeg_quality,
+                    client.render_width,
+                    client.render_height,
                 )
 
         rendered: Dict[Tuple[Any, ...], Optional[str]] = {}
         if self.enable_camera_render and render_keys:
-            for key, (vm, focus, az, el, dist, qual) in render_keys.items():
+            for key, (vm, focus, az, el, dist, qual, rw, rh) in render_keys.items():
                 rendered[key] = await self.run_in_gl(
                     self.render_for_client_sync,
                     room.session,
@@ -725,6 +743,8 @@ class RoomManager:
                     el,
                     dist,
                     qual,
+                    rw,
+                    rh,
                 )
 
         need_part = any(c.role != "host" for c in due_clients)
@@ -744,6 +764,8 @@ class RoomManager:
                 "is_final_arena": room.is_final_arena,
                 "view_mode": client.view_mode,
                 "focus_drone_id": focus,
+                "render_width": client.render_width,
+                "render_height": client.render_height,
                 "frame_b64": rendered.get(key),
                 "telemetry": tel_host if client.role == "host" else tel_part,
                 "viewers": viewers,

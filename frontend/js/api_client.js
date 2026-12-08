@@ -2,6 +2,21 @@
 window.ApiClient = (function () {
   const STORAGE_SERVER_KEY = "dronesim_server_url";
   const STORAGE_TOKEN_KEY = "aero_token";
+  const STORAGE_STREAM_KEY = "dronesim_stream_preset";
+
+  const STREAM_PRESETS = {
+    "540p": { id: "540p", label: "540p", width: 960, height: 540, quality: 80, fps: 20 },
+    "720p": { id: "720p", label: "720p HD", width: 1280, height: 720, quality: 84, fps: 20 },
+    "1080p": { id: "1080p", label: "1080p FHD", width: 1920, height: 1080, quality: 88, fps: 20 },
+  };
+
+  function loadInitialStreamPreset() {
+    try {
+      const saved = localStorage.getItem(STORAGE_STREAM_KEY);
+      if (saved && STREAM_PRESETS[saved]) return saved;
+    } catch {}
+    return "720p";
+  }
 
   function normalizeServerUrl(raw) {
     const trimmed = String(raw || "").trim();
@@ -31,7 +46,9 @@ window.ApiClient = (function () {
 
   class Client {
     constructor() {
-      this.serverUrl = detectInitialServerUrl();
+      this.defaultServerUrl = "";
+      this.manualServerUrl = detectInitialServerUrl();
+      this.serverUrl = this.manualServerUrl;
       this.token = "";
       try {
         this.token = localStorage.getItem(STORAGE_TOKEN_KEY) || "";
@@ -39,6 +56,8 @@ window.ApiClient = (function () {
         this.token = "";
       }
 
+      this.streamPreset = loadInitialStreamPreset();
+      this.streamPresets = STREAM_PRESETS;
       this.serverInfo = null;
       this.serverReachable = false;
       this.lastHealthError = null;
@@ -67,6 +86,24 @@ window.ApiClient = (function () {
       };
     }
 
+    async loadAppConfig() {
+      try {
+        const res = await fetch("./app-config.json", { cache: "no-store" });
+        if (res.ok) {
+          const cfg = await res.json();
+          if (cfg && typeof cfg.defaultServerUrl === "string") {
+            this.defaultServerUrl = normalizeServerUrl(cfg.defaultServerUrl);
+          }
+        }
+      } catch {
+        // Optional when served directly from backend without app-config.json
+      }
+      if (!this.manualServerUrl && this.defaultServerUrl) {
+        this.serverUrl = this.defaultServerUrl;
+      }
+      return this.defaultServerUrl;
+    }
+
     setToken(token) {
       this.token = token || "";
       try {
@@ -76,14 +113,40 @@ window.ApiClient = (function () {
     }
 
     setServerUrl(rawUrl) {
-      this.serverUrl = normalizeServerUrl(rawUrl);
+      const clean = normalizeServerUrl(rawUrl);
+      this.manualServerUrl = clean;
+      this.serverUrl = clean || this.defaultServerUrl || "";
       try {
-        if (this.serverUrl) localStorage.setItem(STORAGE_SERVER_KEY, this.serverUrl);
+        if (clean) localStorage.setItem(STORAGE_SERVER_KEY, clean);
         else localStorage.removeItem(STORAGE_SERVER_KEY);
       } catch {}
       this.serverInfo = null;
       this.wsAuthMode = "first_frame";
       this._emitServerStatus();
+    }
+
+    resetToDefaultServer() {
+      this.setServerUrl("");
+    }
+
+    getStreamPresetConfig() {
+      return STREAM_PRESETS[this.streamPreset] || STREAM_PRESETS["720p"];
+    }
+
+    setStreamPreset(presetId) {
+      if (!STREAM_PRESETS[presetId]) return;
+      this.streamPreset = presetId;
+      try {
+        localStorage.setItem(STORAGE_STREAM_KEY, presetId);
+      } catch {}
+      const cfg = STREAM_PRESETS[presetId];
+      this.sendWs({
+        type: "set_stream",
+        width: cfg.width,
+        height: cfg.height,
+        quality: cfg.quality,
+        fps: cfg.fps,
+      });
     }
 
     getDisplayServerUrl() {
@@ -101,7 +164,13 @@ window.ApiClient = (function () {
 
     buildWsUrl(roomId, viewMode, includeLegacyToken = false) {
       const encodedRoom = encodeURIComponent(roomId);
-      const query = new URLSearchParams({ view: viewMode || "third_person" });
+      const streamCfg = this.getStreamPresetConfig();
+      const query = new URLSearchParams({
+        view: viewMode || "third_person",
+        width: String(streamCfg.width),
+        height: String(streamCfg.height),
+        quality: String(streamCfg.quality),
+      });
       if (includeLegacyToken && this.token) {
         query.set("token", this.token);
       }
@@ -122,7 +191,9 @@ window.ApiClient = (function () {
       if (typeof this.onServerStatusChange === "function") {
         this.onServerStatusChange({
           serverUrl: this.getDisplayServerUrl(),
-          customUrl: this.serverUrl,
+          customUrl: this.manualServerUrl,
+          effectiveUrl: this.serverUrl,
+          defaultUrl: this.defaultServerUrl,
           reachable: this.serverReachable,
           info: this.serverInfo,
           error: this.lastHealthError,
@@ -281,9 +352,17 @@ window.ApiClient = (function () {
       ws.onopen = () => {
         if (this.ws !== ws) return;
         this._wsReconnectAttempt = 0;
+        const streamCfg = this.getStreamPresetConfig();
         if (!useLegacy) {
           this._setWsState("authenticating", null);
-          this.sendWs({ type: "auth", token: this.token });
+          this.sendWs({
+            type: "auth",
+            token: this.token,
+            view_mode: this.wsViewMode,
+            width: streamCfg.width,
+            height: streamCfg.height,
+            quality: streamCfg.quality,
+          });
         } else {
           this._setWsState("connected", null);
         }
@@ -293,6 +372,13 @@ window.ApiClient = (function () {
         if (this.wsFocusDroneId) {
           this.sendWs({ type: "focus_drone", drone_id: this.wsFocusDroneId });
         }
+        this.sendWs({
+          type: "set_stream",
+          width: streamCfg.width,
+          height: streamCfg.height,
+          quality: streamCfg.quality,
+          fps: streamCfg.fps,
+        });
         this._startPingLoop();
       };
 

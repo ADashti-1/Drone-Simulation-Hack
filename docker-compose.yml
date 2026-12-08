@@ -1,0 +1,42 @@
+services:
+  dronesim:
+    build: .
+    container_name: dronesim-server
+    restart: unless-stopped
+    environment:
+      DRONESIM_HOST: "0.0.0.0"
+      DRONESIM_PORT: "8080"
+      DRONESIM_DB_PATH: "/data/hackathon.db"
+      DRONESIM_HOST_PASSWORD: "${DRONESIM_HOST_PASSWORD:?Set DRONESIM_HOST_PASSWORD before starting}"
+      DRONESIM_TRUST_PROXY: "true"
+      DRONESIM_CORS_ORIGINS: "${DRONESIM_CORS_ORIGINS:-*}"
+      DRONESIM_RENDER_WIDTH: "${DRONESIM_RENDER_WIDTH:-1280}"
+      DRONESIM_RENDER_HEIGHT: "${DRONESIM_RENDER_HEIGHT:-720}"
+      DRONESIM_JPEG_QUALITY: "${DRONESIM_JPEG_QUALITY:-84}"
+      DRONESIM_FPS: "${DRONESIM_FPS:-20}"
+      MUJOCO_GL: "${MUJOCO_GL:-osmesa}"
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - dronesim_data:/data
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: dronesim-caddy
+    restart: unless-stopped
+    depends_on:
+      - dronesim
+    environment:
+      DOMAIN: "${DRONESIM_DOMAIN:-:80}"
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  dronesim_data:
+  caddy_data:
+  caddy_config:

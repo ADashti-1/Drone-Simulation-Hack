@@ -1,0 +1,25 @@
+services:
+  - type: web
+    name: dronesim-flight-lab
+    runtime: docker
+    plan: standard
+    healthCheckPath: /api/health
+    envVars:
+      - key: DRONESIM_HOST_PASSWORD
+        generateValue: true
+      - key: DRONESIM_TRUST_PROXY
+        value: "true"
+      - key: DRONESIM_CORS_ORIGINS
+        value: "*"
+      - key: DRONESIM_RENDER_WIDTH
+        value: "1280"
+      - key: DRONESIM_RENDER_HEIGHT
+        value: "720"
+      - key: DRONESIM_FPS
+        value: "20"
+      - key: MUJOCO_GL
+        value: "osmesa"
+    disk:
+      name: dronesim-data
+      mountPath: /data
+      sizeGB: 1

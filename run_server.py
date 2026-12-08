@@ -55,9 +55,12 @@ def main() -> None:
     logger.info("Drone Simulation Hack server v%s starting", SERVER_VERSION)
     logger.info("Listening on %s:%d (%s)", cfg.host, cfg.port, url)
     logger.info(
-        "Database=%s | Render=%s | FPS=%.0f | MaxRooms=%d | CORS=%s | TrustProxy=%s",
+        "Database=%s | Render=%s (%dx%d q=%d @ %.0f FPS) | MaxRooms=%d | CORS=%s | TrustProxy=%s",
         os.path.abspath(cfg.db_path),
         cfg.enable_camera_render,
+        cfg.render_width,
+        cfg.render_height,
+        cfg.jpeg_quality,
         cfg.stream_fps,
         cfg.max_rooms,
         ",".join(cfg.cors_origins),

@@ -169,8 +169,8 @@ def assemble_world(
       <compiler angle="degree" coordinate="local"/>
       <option timestep="{timestep:.5f}" gravity="0 0 -9.81" integrator="RK4" iterations="40"/>
       <visual>
-        <global offwidth="1280" offheight="720"/>
-        <quality shadowsize="2048"/>
+        <global offwidth="1920" offheight="1080"/>
+        <quality shadowsize="2048" offsamples="4"/>
         <headlight ambient="0.30 0.32 0.36" diffuse="0.45 0.46 0.48" specular="0.15 0.15 0.15"/>
         <rgba haze="0.10 0.12 0.15 1"/>
       </visual>

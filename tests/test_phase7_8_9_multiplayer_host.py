@@ -469,14 +469,66 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
             await ws.send_json({"type": "sim_control", "action": "stop"})
 
     async def test_config_from_env_and_args(self):
-        cfg = ServerConfig.from_env_and_args(["--host", "0.0.0.0", "--port", "9090", "--no-render", "--trust-proxy", "--fps", "12"])
+        cfg = ServerConfig.from_env_and_args([
+            "--host", "0.0.0.0", "--port", "9090", "--no-render", "--trust-proxy",
+            "--fps", "12", "--render-width", "1920", "--render-height", "1080", "--jpeg-quality", "90",
+        ])
         self.assertEqual(cfg.host, "0.0.0.0")
         self.assertEqual(cfg.port, 9090)
         self.assertFalse(cfg.enable_camera_render)
         self.assertTrue(cfg.trust_proxy)
         self.assertEqual(cfg.stream_fps, 12.0)
+        self.assertEqual(cfg.render_width, 1920)
+        self.assertEqual(cfg.render_height, 1080)
+        self.assertEqual(cfg.jpeg_quality, 90)
         self.assertTrue(cfg.is_public_bind)
         self.assertTrue(cfg.using_default_host_password)
+
+    async def test_pwa_routes_and_hd_ws_stream_resolution(self):
+        # Verify PWA manifest, service worker, runtime config, icons, and root-mounted static assets
+        for path, expected_sub in (
+            ("/manifest.json", "DroneSim"),
+            ("/sw.js", "CACHE_NAME"),
+            ("/app-config.json", "defaultServerUrl"),
+            ("/icon.svg", "<svg"),
+            ("/css/styles.css", "sim-viewport-wrap"),
+            ("/js/app.js", "loadAppConfig"),
+            ("/vendor/codemirror/lib/codemirror.js", "CodeMirror"),
+        ):
+            r = await self.client.get(path)
+            self.assertEqual(r.status, 200, f"GET {path} failed")
+            txt = await r.text()
+            self.assertIn(expected_sub, txt, f"Unexpected content for {path}")
+
+        r_info = await self.client.get("/api/server/info")
+        self.assertEqual(r_info.status, 200)
+        info = await r_info.json()
+        self.assertEqual(info["default_render_width"], 1280)
+        self.assertEqual(info["default_render_height"], 720)
+        self.assertEqual(info["max_render_width"], 1920)
+        self.assertEqual(info["max_render_height"], 1080)
+
+        # Verify WS auth + dynamic set_stream resolution switch updates sim_frame dimensions
+        u = await self._register("hd_pilot")
+        hu = {"Authorization": f"Bearer {u['token']}"}
+        team = (await (await self.client.post("/api/teams/create", json={"name": "HDTeam"}, headers=hu)).json())["team"]
+
+        async with self.client.ws_connect(f"/ws/room/{team['team_id']}") as ws:
+            await ws.send_json({"type": "auth", "token": u["token"], "width": 1280, "height": 720, "quality": 84})
+            self.assertEqual((await ws.receive_json())["type"], "auth_ok")
+            init = await ws.receive_json()
+            self.assertEqual(init["type"], "sim_frame")
+            self.assertEqual(init["render_width"], 1280)
+            self.assertEqual(init["render_height"], 720)
+
+            await ws.send_json({"type": "set_stream", "width": 1920, "height": 1080, "quality": 88})
+            got_fhd = False
+            for _ in range(8):
+                m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
+                if m.get("type") == "sim_frame" and m.get("render_width") == 1920 and m.get("render_height") == 1080:
+                    got_fhd = True
+                    break
+            self.assertTrue(got_fhd, "Client should receive updated 1920x1080 sim_frame after set_stream")
 
 
 if __name__ == "__main__":

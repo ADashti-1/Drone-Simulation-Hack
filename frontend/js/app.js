@@ -18,6 +18,12 @@ window.App = {
   editingDrone: null,
   editingValidation: null,
   drone3d: null,
+  pendingJoinCode: "",
+  _deferredInstallPrompt: null,
+  VALID_VIEWS: new Set([
+    "dashboard", "competition", "builder", "catalog", "sensors",
+    "ide", "sim", "team", "leaderboard", "help", "host",
+  ]),
 
   activeSimRoomId: null,
   simViewMode: "third_person",
@@ -76,6 +82,7 @@ window.App = {
 
   async init() {
     this._bindGlobalChrome();
+    this._initPwaAndDeepLinks();
 
     window.ApiClient.onUnauthorized = () => {
       if (!this.user) return;
@@ -103,7 +110,7 @@ window.App = {
         if (msg.frame_b64) this.lastSimFrameB64 = msg.frame_b64;
         this.updateTopbar();
         if (this.currentView === "sim" && window.SimController) {
-          window.SimController.onFrame();
+          window.SimController.onFrame(msg);
         } else if (this.currentView === "ide" && window.IdeWorkspace) {
           window.IdeWorkspace.syncDiagnosticsFromState();
         }
@@ -116,7 +123,95 @@ window.App = {
       },
     });
 
+    await window.ApiClient.loadAppConfig();
     await this._bootstrapBackend();
+  },
+
+  _initPwaAndDeepLinks() {
+    // Capture shareable team invite links (?join=A1B2C3)
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const joinCode = (params.get("join") || "").trim().toUpperCase();
+      if (joinCode) {
+        this.pendingJoinCode = joinCode;
+      }
+    } catch {}
+
+    // Restore initial view from URL hash (#ide, #sim, #builder, etc.)
+    const initialHash = (window.location.hash || "").replace(/^#/, "").trim();
+    if (this.VALID_VIEWS.has(initialHash)) {
+      this.currentView = initialHash;
+    }
+
+    const syncFromHash = () => {
+      const h = (window.location.hash || "").replace(/^#/, "").trim();
+      if (this.VALID_VIEWS.has(h) && h !== this.currentView) {
+        if (h === "host" && (!this.user || this.user.role !== "host")) return;
+        this.navigate(h, true);
+      }
+    };
+    window.addEventListener("hashchange", syncFromHash);
+    window.addEventListener("popstate", syncFromHash);
+
+    // Register PWA Service Worker (works over HTTPS and localhost)
+    if ("serviceWorker" in navigator && (window.location.protocol === "https:" || window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")) {
+      navigator.serviceWorker.register("./sw.js").catch(() => {});
+    }
+
+    // Capture browser install prompt for native-like desktop/mobile install button
+    window.addEventListener("beforeinstallprompt", (e) => {
+      e.preventDefault();
+      this._deferredInstallPrompt = e;
+      const btn = document.getElementById("pwa-install-btn");
+      if (btn) btn.classList.remove("hidden");
+    });
+
+    window.addEventListener("appinstalled", () => {
+      this._deferredInstallPrompt = null;
+      const btn = document.getElementById("pwa-install-btn");
+      if (btn) btn.classList.add("hidden");
+      this.toast("DroneSim installed as an app", "success");
+    });
+  },
+
+  async promptPwaInstall() {
+    if (!this._deferredInstallPrompt) return;
+    const promptEvt = this._deferredInstallPrompt;
+    this._deferredInstallPrompt = null;
+    try {
+      promptEvt.prompt();
+      await promptEvt.userChoice;
+    } catch {}
+    const btn = document.getElementById("pwa-install-btn");
+    if (btn) btn.classList.add("hidden");
+  },
+
+  _copyText(text, successMsg) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        () => this.toast(successMsg, "success"),
+        () => this.toast(text, "info")
+      );
+    } else {
+      this.toast(text, "info");
+    }
+  },
+
+  buildShareableUrl(extraParams = {}, hashView = "") {
+    const url = new URL(window.location.href);
+    url.search = "";
+    if (window.ApiClient.manualServerUrl) {
+      url.searchParams.set("server", window.ApiClient.manualServerUrl);
+    }
+    Object.entries(extraParams || {}).forEach(([k, v]) => {
+      if (v) url.searchParams.set(k, String(v));
+    });
+    url.hash = hashView ? `#${hashView}` : (this.currentView ? `#${this.currentView}` : "");
+    return url.toString();
+  },
+
+  copyShareableAppUrl() {
+    this._copyText(this.buildShareableUrl(), "Shareable app link copied");
   },
 
   async _bootstrapBackend() {
@@ -143,6 +238,14 @@ window.App = {
       try {
         await this.loadUserSession();
         this.hideAuth();
+        if (this.pendingJoinCode && !this.team) {
+          this.currentView = "team";
+        }
+        if (this.currentView === "host" && (!this.user || this.user.role !== "host")) {
+          this.currentView = "dashboard";
+        }
+        this.navigate(this.currentView, true);
+        return;
       } catch {
         window.ApiClient.setToken("");
         this.showAuth();
@@ -180,8 +283,10 @@ window.App = {
         } else if (btn.dataset.addSensor) {
           this.addSensor(btn.dataset.addSensor);
         } else if (btn.dataset.copyCode) {
-          if (navigator.clipboard) navigator.clipboard.writeText(btn.dataset.copyCode);
-          this.toast("Invite code copied", "success");
+          this._copyText(btn.dataset.copyCode, "Invite code copied");
+        } else if (btn.dataset.copyInviteLink) {
+          const link = this.buildShareableUrl({ join: btn.dataset.copyInviteLink }, "team");
+          this._copyText(link, "Shareable team invite link copied");
         } else if (btn.dataset.teamEdit) {
           this.selectEditingDrone(btn.dataset.teamEdit);
           this.navigate("builder");
@@ -218,7 +323,8 @@ window.App = {
 
     if (pill) {
       pill.className = `btn btn-xs server-pill ${status.reachable ? "server-online" : "server-offline"}`;
-      const hostLabel = status.customUrl ? status.customUrl.replace(/^https?:\/\//, "") : window.location.host;
+      const effective = status.effectiveUrl || status.customUrl || "";
+      const hostLabel = effective ? effective.replace(/^https?:\/\//, "") : window.location.host;
       pill.innerHTML = `<span class="status-dot"></span><span class="mono">${this.esc(hostLabel)}</span>`;
       pill.title = status.reachable
         ? `Connected to ${status.serverUrl}${status.info && status.info.version ? ` (v${status.info.version})` : ""}`
@@ -255,7 +361,12 @@ window.App = {
     const m = document.getElementById("server-modal");
     if (!m) return;
     const inp = document.getElementById("server-modal-url");
-    if (inp) inp.value = window.ApiClient.serverUrl || "";
+    if (inp) {
+      inp.value = window.ApiClient.manualServerUrl || "";
+      inp.placeholder = window.ApiClient.defaultServerUrl
+        ? `Default: ${window.ApiClient.defaultServerUrl}`
+        : "Leave blank for same-origin (or https://...)";
+    }
     m.classList.remove("hidden");
     window.ApiClient.checkHealth();
   },
@@ -263,6 +374,10 @@ window.App = {
   closeServerModal() {
     const m = document.getElementById("server-modal");
     if (m) m.classList.add("hidden");
+  },
+
+  async resetServerUrl(fromModal = false) {
+    await this.applyServerUrl("", fromModal);
   },
 
   async applyServerUrl(rawUrl, fromModal = false) {
@@ -283,7 +398,12 @@ window.App = {
     const el = document.getElementById("auth-overlay");
     if (el) el.classList.remove("hidden");
     const inp = document.getElementById("auth-server-url");
-    if (inp) inp.value = window.ApiClient.serverUrl || "";
+    if (inp) {
+      inp.value = window.ApiClient.manualServerUrl || "";
+      inp.placeholder = window.ApiClient.defaultServerUrl
+        ? `Default: ${window.ApiClient.defaultServerUrl}`
+        : "Leave blank for this server (or https://...)";
+    }
   },
 
   hideAuth() {
@@ -304,7 +424,7 @@ window.App = {
     errEl.classList.add("hidden");
 
     const srvInp = document.getElementById("auth-server-url");
-    if (srvInp && srvInp.value.trim() !== (window.ApiClient.serverUrl || "")) {
+    if (srvInp && srvInp.value.trim() !== (window.ApiClient.manualServerUrl || "")) {
       window.ApiClient.setServerUrl(srvInp.value.trim());
       const ok = await window.ApiClient.checkHealth();
       if (!ok) {
@@ -337,7 +457,11 @@ window.App = {
       await this.loadUserSession();
       this.hideAuth();
       this.toast(`Signed in as ${this.user.username}`, "success");
-      this.render();
+      if (this.pendingJoinCode && !this.team) {
+        this.navigate("team");
+      } else {
+        this.navigate(this.currentView, true);
+      }
     } catch (err) {
       errEl.textContent = err.message;
       errEl.classList.remove("hidden");
@@ -462,7 +586,8 @@ window.App = {
     }
   },
 
-  navigate(view) {
+  navigate(view, fromHash = false) {
+    if (!this.VALID_VIEWS.has(view)) view = "dashboard";
     if (this.currentView === "sim" && view !== "sim") {
       if (window.SimController) window.SimController.destroy();
       window.ApiClient.disconnectRoom();
@@ -476,6 +601,16 @@ window.App = {
     }
 
     this.currentView = view;
+    if (!fromHash) {
+      const targetHash = `#${view}`;
+      if (window.location.hash !== targetHash) {
+        try {
+          window.history.pushState(null, "", targetHash);
+        } catch {
+          window.location.hash = targetHash;
+        }
+      }
+    }
     document.querySelectorAll("#main-nav .nav-item").forEach((b) => {
       b.classList.toggle("active", b.dataset.view === view);
     });
@@ -573,6 +708,11 @@ window.App = {
       window.IdeWorkspace.mount(this);
     } else if (this.currentView === "sim" && window.SimController) {
       window.SimController.mount(this);
+    } else if (this.currentView === "team" && this.pendingJoinCode && !this.team) {
+      const joinInp = document.getElementById("join-team-code");
+      if (joinInp && !joinInp.value) {
+        joinInp.value = this.pendingJoinCode;
+      }
     }
   },
 
@@ -598,6 +738,7 @@ window.App = {
     try {
       const d = await this.api("api/teams/join", { method: "POST", body: JSON.stringify({ invite_code }) });
       this.team = d.team;
+      this.pendingJoinCode = "";
       this.activeSimRoomId = this.team.team_id;
       await this.loadUserSession();
       this.toast(`Joined team '${this.team.name}'`, "success");

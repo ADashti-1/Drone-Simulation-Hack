@@ -105,6 +105,56 @@ window.App = {
     return Number((this.competition && this.competition.max_drones_per_team) || 3);
   },
 
+  isGlobalFreeze() {
+    return Boolean(this.competition && this.competition.submissions_locked);
+  },
+
+  isTeamSubmissionLocked() {
+    return Boolean(this.isGlobalFreeze() || (this.team && this.team.submission_locked));
+  },
+
+  isTeamReadyForFinal() {
+    return Boolean(this.team && this.team.ready_for_final);
+  },
+
+  formatSubmissionTime(ts) {
+    if (!ts) return "";
+    try {
+      return new Date(Number(ts) * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    } catch {
+      return "";
+    }
+  },
+
+  renderSubmissionBanner() {
+    if (!this.team || !this.isTeamSubmissionLocked()) return "";
+    const globalFreeze = this.isGlobalFreeze();
+    const ready = this.isTeamReadyForFinal();
+    const dotCls = ready ? "dot-green" : "dot-amber";
+    const title = globalFreeze
+      ? (ready ? "Submitted & frozen by host for Final arena" : "Submissions frozen by host for Final arena")
+      : "Team submission locked for Final arena";
+    const sub = globalFreeze
+      ? "Editing hardware and code is disabled until the host unfreezes submissions — you can still run practice simulations"
+      : `Fleet and code are frozen for judging${this.team.submitted_by ? ` (submitted by ${this.team.submitted_by}${this.team.submitted_at ? ` at ${this.formatSubmissionTime(this.team.submitted_at)}` : ""})` : ""}`;
+    return `
+      <div class="submission-lock-banner ${globalFreeze ? "is-frozen" : "is-ready"}" role="status">
+        <div class="submission-lock-copy">
+          <div class="row-tight">
+            <span class="status-dot ${dotCls}"></span>
+            <strong>${this.esc(title)}</strong>
+          </div>
+          <span class="text-muted-sm">${this.esc(sub)}</span>
+        </div>
+        <div class="row-tight">
+          ${globalFreeze
+            ? `<span class="meta-text">Read-only</span>`
+            : `<button type="button" class="btn btn-xs btn-outline" onclick="App.setTeamSubmission(false, false)">Unlock to edit</button>`}
+        </div>
+      </div>
+    `;
+  },
+
   isTeamSimRoom() {
     return Boolean(this.team && this.activeSimRoomId === this.team.team_id);
   },
@@ -362,6 +412,10 @@ window.App = {
           this.deleteTeamDrone(btn.dataset.teamDelete);
         } else if (btn.dataset.hostCtrl && btn.dataset.teamId) {
           this.hostRoomControl(btn.dataset.teamId, btn.dataset.hostCtrl);
+        } else if (btn.dataset.hostSubToggle && btn.dataset.teamId) {
+          const nextReady = btn.dataset.nextReady === "1";
+          const nextLock = btn.dataset.nextLock === "1";
+          this.hostSetTeamSubmission(btn.dataset.teamId, nextReady, nextLock);
         } else if (btn.dataset.hostInspect) {
           this.hostInspectTeam(btn.dataset.hostInspect);
         } else if (btn.dataset.hostWatch) {
@@ -381,6 +435,7 @@ window.App = {
 
     window.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
+        this.closeConfirmModal(false);
         this.closeServerModal();
         this.closeSidebar();
       }
@@ -447,6 +502,54 @@ window.App = {
   closeServerModal() {
     const m = document.getElementById("server-modal");
     if (m) m.classList.add("hidden");
+  },
+
+  _confirmResolver: null,
+
+  confirmAction({ title = "Are you sure?", message = "", detail = "", confirmLabel = "Confirm", confirmVariant = "btn-primary" } = {}) {
+    const modal = document.getElementById("confirm-modal");
+    if (!modal) return Promise.resolve(true);
+    if (this._confirmResolver) {
+      const prev = this._confirmResolver;
+      this._confirmResolver = null;
+      prev(false);
+    }
+    const titleEl = document.getElementById("confirm-modal-title");
+    const msgEl = document.getElementById("confirm-modal-message");
+    const detailEl = document.getElementById("confirm-modal-detail");
+    const okBtn = document.getElementById("confirm-modal-ok");
+    if (titleEl) titleEl.textContent = title;
+    if (msgEl) msgEl.textContent = message;
+    if (detailEl) {
+      if (detail) {
+        detailEl.textContent = detail;
+        detailEl.classList.remove("hidden");
+      } else {
+        detailEl.textContent = "";
+        detailEl.classList.add("hidden");
+      }
+    }
+    if (okBtn) {
+      okBtn.textContent = confirmLabel;
+      okBtn.className = `btn btn-sm ${confirmVariant || "btn-primary"}`;
+    }
+    modal.classList.remove("hidden");
+    setTimeout(() => {
+      if (okBtn) okBtn.focus();
+    }, 10);
+    return new Promise((resolve) => {
+      this._confirmResolver = resolve;
+    });
+  },
+
+  closeConfirmModal(confirmed = false) {
+    const modal = document.getElementById("confirm-modal");
+    if (modal) modal.classList.add("hidden");
+    if (this._confirmResolver) {
+      const resolve = this._confirmResolver;
+      this._confirmResolver = null;
+      resolve(Boolean(confirmed));
+    }
   },
 
   async resetServerUrl(fromModal = false) {
@@ -558,6 +661,9 @@ window.App = {
     const me = await this.api("api/auth/me");
     this.user = me;
     this.team = me.team;
+    if (typeof me.submissions_locked === "boolean") {
+      this.competition = Object.assign({}, this.competition || {}, { submissions_locked: me.submissions_locked });
+    }
     document.getElementById("ui-username").textContent = me.username;
     document.getElementById("ui-user-meta").textContent = `${this.formatStatus(me.role)}${me.team ? " · " + me.team.name : ""}`;
     const isHost = me.role === "host";
@@ -578,7 +684,21 @@ window.App = {
     }
     const teamPill = document.getElementById("topbar-team-pill");
     if (teamPill) {
-      teamPill.innerHTML = `<span class="status-dot ${this.team ? "dot-green" : "dot-muted"}"></span><span>${this.esc(this.team ? this.team.name : "No team")}</span>`;
+      let dot = "dot-muted";
+      let label = "No team";
+      if (this.team) {
+        if (this.isGlobalFreeze()) {
+          dot = this.team.ready_for_final ? "dot-green" : "dot-amber";
+          label = `${this.team.name} · Frozen`;
+        } else if (this.team.ready_for_final) {
+          dot = "dot-green";
+          label = `${this.team.name} · Ready`;
+        } else {
+          dot = "dot-green";
+          label = this.team.name;
+        }
+      }
+      teamPill.innerHTML = `<span class="status-dot ${dot}"></span><span>${this.esc(label)}</span>`;
     }
     const sp = document.getElementById("topbar-sim-pill");
     if (sp) {
@@ -679,15 +799,87 @@ window.App = {
           this.render();
         }
       });
+    } else if (evt === "submission_updated") {
+      if (payload && payload.team && this.team && payload.team.team_id === this.team.team_id) {
+        this.team = payload.team;
+      }
+      if (payload && typeof payload.submissions_locked === "boolean") {
+        this.competition = Object.assign({}, this.competition || {}, { submissions_locked: payload.submissions_locked });
+      }
+      this._syncSubmissionUi();
     } else if (evt === "settings_updated") {
       const nextSettings = (msg.data && msg.data.settings) || msg.settings;
       if (nextSettings) this.competition = nextSettings;
-      this.updateTopbar();
-      if (this.currentView === "sim" && window.SimController) {
-        window.SimController.syncFleetHeader();
-      } else if (this.currentView === "competition" || this.currentView === "dashboard" || this.currentView === "host") {
+      this._syncSubmissionUi();
+      if (this.currentView === "competition" || this.currentView === "host") {
         this.render();
       }
+    }
+  },
+
+  _syncSubmissionUi() {
+    this.updateTopbar();
+    if (this.currentView === "sim" && window.SimController) {
+      window.SimController.syncFleetHeader();
+      window.SimController._lastFleetKeys = "";
+      window.SimController.patchAll();
+    } else if (this.currentView === "ide" && window.IdeWorkspace) {
+      window.IdeWorkspace.syncLockState();
+    } else if (
+      this.currentView === "team" ||
+      this.currentView === "dashboard" ||
+      this.currentView === "builder" ||
+      this.currentView === "sensors"
+    ) {
+      this.render();
+    }
+  },
+
+  async setTeamSubmission(ready, lock = ready) {
+    if (!this.team) {
+      this.toast("Create or join a team first", "error");
+      return;
+    }
+    if (this.isGlobalFreeze()) {
+      this.toast("Submissions are frozen by the host for Final arena", "error");
+      return;
+    }
+    const confirmed = await this.confirmAction(
+      ready
+        ? {
+            title: "Submit for Final arena?",
+            message: "Are you sure you want to submit? This validates every drone's hardware and Python code, then locks your team from further edits while still allowing practice runs.",
+            detail: `${this.team.name} · ${this.plural((this.teamDrones || []).length, "drone")} ready to freeze`,
+            confirmLabel: "Yes, submit & lock",
+            confirmVariant: "btn-primary",
+          }
+        : {
+            title: "Unlock team submission?",
+            message: "Are you sure you want to unlock? Your team will be unmarked as ready for Final arena until you submit again.",
+            detail: `${this.team.name} · Re-enables hardware and Python editing`,
+            confirmLabel: "Yes, unlock",
+            confirmVariant: "btn-secondary",
+          }
+    );
+    if (!confirmed) return;
+    try {
+      const res = await this.api("api/team/submission", {
+        method: "POST",
+        body: JSON.stringify({ ready: !!ready, lock: !!lock }),
+      });
+      if (res.team) this.team = res.team;
+      if (typeof res.submissions_locked === "boolean") {
+        this.competition = Object.assign({}, this.competition || {}, { submissions_locked: res.submissions_locked });
+      }
+      this._syncSubmissionUi();
+      this.toast(
+        ready
+          ? "Submitted & locked for Final arena"
+          : "Submission unlocked — editing re-enabled",
+        "success"
+      );
+    } catch (e) {
+      this.toast(e.message, "error");
     }
   },
 
@@ -906,6 +1098,10 @@ window.App = {
       this.toast("Create or join a team first", "error");
       return;
     }
+    if (this.isTeamSubmissionLocked()) {
+      this.toast(this.isGlobalFreeze() ? "Submissions are frozen by the host" : "Team submission is locked — unlock to add drones", "error");
+      return;
+    }
     const maxDrones = this.getMaxDrones();
     if (this.teamDrones.length >= maxDrones) {
       this.toast(`Fleet limit reached (${this.plural(maxDrones, "drone")})`, "error");
@@ -968,6 +1164,10 @@ window.App = {
 
   async deleteTeamDrone(droneId) {
     if (!droneId) return;
+    if (this.isTeamSubmissionLocked()) {
+      this.toast(this.isGlobalFreeze() ? "Submissions are frozen by the host" : "Team submission is locked — unlock to remove drones", "error");
+      return;
+    }
     if (this.teamDrones.length <= 1) {
       this.toast("At least 1 drone is required in a team fleet", "error");
       return;
@@ -1016,6 +1216,10 @@ window.App = {
   },
 
   async syncFocusedScriptToAll() {
+    if (this.isTeamSubmissionLocked()) {
+      this.toast(this.isGlobalFreeze() ? "Submissions are frozen by the host" : "Team submission is locked — unlock to edit scripts", "error");
+      return;
+    }
     const drones = this.teamDrones || [];
     if (drones.length < 2) return;
     const focusedId = window.SimController && window.SimController.focusDroneId;
@@ -1221,6 +1425,10 @@ window.App = {
   },
 
   async saveCurrentDrone() {
+    if (this.isTeamSubmissionLocked()) {
+      this.toast(this.isGlobalFreeze() ? "Submissions are frozen by the host" : "Team submission is locked — unlock to save hardware", "error");
+      return;
+    }
     try {
       const res = await this.api("api/team/drones", {
         method: "POST",
@@ -1309,6 +1517,103 @@ window.App = {
   toggleFinalArenaTeam(teamId, checked) {
     if (checked) this.uiState.finalArenaSelection.add(teamId);
     else this.uiState.finalArenaSelection.delete(teamId);
+  },
+
+  hostSelectAllReadyTeams() {
+    const rooms = (this.hostOverview && this.hostOverview.rooms) || [];
+    const readyIds = rooms.filter((r) => r.team && r.team.ready_for_final).map((r) => r.team.team_id);
+    if (!readyIds.length) {
+      this.toast("No teams are marked ready for Final arena yet", "info");
+      return;
+    }
+    this.uiState.finalArenaSelection = new Set(readyIds);
+    document.querySelectorAll("#host-final-team-list .final-team-cb").forEach((cb) => {
+      cb.checked = this.uiState.finalArenaSelection.has(cb.value);
+    });
+    this.toast(`Selected ${this.plural(readyIds.length, "ready team")}`, "success");
+  },
+
+  async hostToggleGlobalFreeze() {
+    const nextLocked = !this.isGlobalFreeze();
+    const confirmed = await this.confirmAction(
+      nextLocked
+        ? {
+            title: "Freeze all team submissions?",
+            message: "Are you sure? Every team will become read-only and cannot edit drones, change Python code, or unlock submissions until you unfreeze.",
+            confirmLabel: "Yes, freeze all",
+            confirmVariant: "btn-danger",
+          }
+        : {
+            title: "Unfreeze all team submissions?",
+            message: "Are you sure? Teams will be able to unlock their submissions and edit drones and Python scripts again.",
+            confirmLabel: "Yes, unfreeze all",
+            confirmVariant: "btn-primary",
+          }
+    );
+    if (!confirmed) return;
+    try {
+      const res = await this.api("api/host/settings", {
+        method: "POST",
+        body: JSON.stringify({ submissions_locked: nextLocked }),
+      });
+      if (res.settings) this.competition = res.settings;
+      this.updateTopbar();
+      this.toast(
+        nextLocked
+          ? "Froze all team submissions for Final arena"
+          : "Unfroze team submissions",
+        "success"
+      );
+      if (window.HostMonitor && window.HostMonitor.mounted) {
+        window.HostMonitor.refreshNow();
+      } else {
+        await this.refreshHostOverview(true);
+      }
+    } catch (e) {
+      this.toast(e.message, "error");
+    }
+  },
+
+  async hostSetTeamSubmission(teamId, ready, lock = ready) {
+    const rooms = (this.hostOverview && this.hostOverview.rooms) || [];
+    const match = rooms.find((r) => r.team && r.team.team_id === teamId);
+    const label = (match && match.team && match.team.name) || teamId;
+    const confirmed = await this.confirmAction(
+      lock
+        ? {
+            title: `Mark ${label} ready & lock?`,
+            message: `Are you sure you want to mark ${label} as ready for Final arena and lock their fleet and Python code?`,
+            confirmLabel: "Yes, mark ready",
+            confirmVariant: "btn-primary",
+          }
+        : {
+            title: `Unlock ${label}?`,
+            message: `Are you sure you want to unlock ${label}? Their submission will return to draft so they can edit again.`,
+            confirmLabel: "Yes, unlock",
+            confirmVariant: "btn-secondary",
+          }
+    );
+    if (!confirmed) return;
+    try {
+      const res = await this.api(`api/host/room/${encodeURIComponent(teamId)}/submission`, {
+        method: "POST",
+        body: JSON.stringify({ ready: !!ready, lock: !!lock }),
+      });
+      const tname = (res.team && res.team.name) || teamId;
+      this.toast(
+        lock
+          ? `Locked ${tname}${ready ? " (Ready for Final)" : ""}`
+          : `Unlocked ${tname}`,
+        "success"
+      );
+      if (window.HostMonitor && window.HostMonitor.mounted) {
+        window.HostMonitor.refreshNow();
+      } else {
+        await this.refreshHostOverview(true);
+      }
+    } catch (e) {
+      this.toast(e.message, "error");
+    }
   },
 
   async hostRoomControl(teamId, action) {

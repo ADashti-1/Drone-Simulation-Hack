@@ -108,6 +108,9 @@ class CompetitionSettings:
     track_b_weights: TrackBScoringWeights = field(default_factory=TrackBScoringWeights)
     ranking_formula: str = "score_primary"  # "score_primary", "time_weighted", "efficiency_weighted"
 
+    # Final submission freeze (host-controlled global lock)
+    submissions_locked: bool = False
+
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
 

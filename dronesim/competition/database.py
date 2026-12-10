@@ -64,7 +64,11 @@ class HackathonDatabase:
                     name TEXT UNIQUE NOT NULL,
                     invite_code TEXT UNIQUE NOT NULL,
                     owner_user_id TEXT NOT NULL,
-                    created_at REAL NOT NULL
+                    created_at REAL NOT NULL,
+                    ready_for_final INTEGER NOT NULL DEFAULT 0,
+                    submitted_at REAL,
+                    submitted_by TEXT,
+                    submission_locked INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS team_drones (
                     team_id TEXT NOT NULL,
@@ -114,6 +118,17 @@ class HackathonDatabase:
                 );
                 """
             )
+            # Idempotent migration for existing databases created before final submission columns
+            team_cols = {row["name"] for row in conn.execute("PRAGMA table_info(teams)").fetchall()}
+            migrations = (
+                ("ready_for_final", "INTEGER NOT NULL DEFAULT 0"),
+                ("submitted_at", "REAL"),
+                ("submitted_by", "TEXT"),
+                ("submission_locked", "INTEGER NOT NULL DEFAULT 0"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in team_cols:
+                    conn.execute(f"ALTER TABLE teams ADD COLUMN {col_name} {col_def}")
             conn.commit()
 
     @staticmethod
@@ -351,6 +366,15 @@ class HackathonDatabase:
             conn.execute("UPDATE users SET team_id = NULL WHERE user_id = ?", (user_id,))
             conn.commit()
 
+    @staticmethod
+    def _normalize_team_dict(row: sqlite3.Row) -> Dict[str, Any]:
+        d = dict(row)
+        d["ready_for_final"] = bool(d.get("ready_for_final", 0))
+        d["submission_locked"] = bool(d.get("submission_locked", 0))
+        d["submitted_at"] = float(d["submitted_at"]) if d.get("submitted_at") is not None else None
+        d["submitted_by"] = str(d["submitted_by"]) if d.get("submitted_by") else None
+        return d
+
     def get_team(self, team_id: str) -> Optional[Dict[str, Any]]:
         with self._lock, self._connect() as conn:
             t = conn.execute("SELECT * FROM teams WHERE team_id = ?", (team_id,)).fetchone()
@@ -359,7 +383,7 @@ class HackathonDatabase:
             members = conn.execute(
                 "SELECT user_id, username, role FROM users WHERE team_id = ?", (team_id,)
             ).fetchall()
-            out = dict(t)
+            out = self._normalize_team_dict(t)
             out["members"] = [dict(m) for m in members]
             return out
 
@@ -368,13 +392,41 @@ class HackathonDatabase:
             rows = conn.execute("SELECT * FROM teams ORDER BY created_at ASC").fetchall()
             result = []
             for r in rows:
-                d = dict(r)
+                d = self._normalize_team_dict(r)
                 members = conn.execute(
                     "SELECT user_id, username, role FROM users WHERE team_id = ?", (r["team_id"],)
                 ).fetchall()
                 d["members"] = [dict(m) for m in members]
                 result.append(d)
             return result
+
+    def set_team_submission(
+        self,
+        team_id: str,
+        ready_for_final: bool,
+        submission_locked: bool,
+        actor: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        with self._lock, self._connect() as conn:
+            existing = conn.execute("SELECT submitted_at, submitted_by FROM teams WHERE team_id = ?", (team_id,)).fetchone()
+            if not existing:
+                return None
+            if ready_for_final:
+                sub_at = time.time()
+                sub_by = actor or existing["submitted_by"]
+            else:
+                sub_at = None
+                sub_by = None
+            conn.execute(
+                """
+                UPDATE teams
+                SET ready_for_final = ?, submitted_at = ?, submitted_by = ?, submission_locked = ?
+                WHERE team_id = ?
+                """,
+                (1 if ready_for_final else 0, sub_at, sub_by, 1 if submission_locked else 0, team_id),
+            )
+            conn.commit()
+        return self.get_team(team_id)
 
     # --- Team Drones & Code ---
     def save_team_drone(self, team_id: str, drone_id: str, config_dict: Dict[str, Any], code_text: str) -> None:

@@ -385,6 +385,10 @@ drone.set_motor_commands(*cmds)
     }
 
     insertSnippet(code) {
+      if (this.app && this.app.isTeamSubmissionLocked()) {
+        this.app.toast("Submission is locked — unlock to edit code", "error");
+        return;
+      }
       if (this.cm) {
         const doc = this.cm.getDoc();
         const cur = doc.getCursor();
@@ -449,6 +453,7 @@ drone.set_motor_commands(*cmds)
       this._bindToolbarInputs();
       this.validateRes = app.uiState.codeCheck || null;
       this.syncDiagnosticsFromState();
+      this.syncLockState();
       this._updateStatusBar();
       this._renderConsoleBody();
 
@@ -462,10 +467,12 @@ drone.set_motor_commands(*cmds)
 
     _mountCodeMirror(host, initialCode) {
       host.innerHTML = "";
+      const locked = Boolean(this.app && this.app.isTeamSubmissionLocked());
       const cm = window.CodeMirror(host, {
         value: initialCode,
         mode: { name: "python", version: 3, singleLineStringErrors: false },
         theme: "dronesim",
+        readOnly: locked,
         lineNumbers: true,
         styleActiveLine: true,
         indentUnit: 4,
@@ -528,6 +535,7 @@ drone.set_motor_commands(*cmds)
       host.innerHTML = `<textarea id="ide-textarea" class="code-editor ide-fallback" spellcheck="false"></textarea>`;
       const ta = host.querySelector("textarea");
       ta.value = initialCode;
+      ta.readOnly = Boolean(this.app && this.app.isTeamSubmissionLocked());
       ta.addEventListener("input", () => this._handleCodeChanged());
       ta.addEventListener("keydown", (e) => {
         if (e.key === "Tab") {
@@ -571,9 +579,14 @@ drone.set_motor_commands(*cmds)
 
     _updateStatusBar() {
       const badge = document.getElementById("ide-dirty-badge");
+      const locked = Boolean(this.app && this.app.isTeamSubmissionLocked());
       if (badge) {
         badge.className = "status-indicator";
-        badge.innerHTML = `<span class="status-dot ${this.dirty ? "dot-amber" : "dot-green"}"></span><span>${this.dirty ? "Unsaved draft" : "Saved"}</span>`;
+        if (locked) {
+          badge.innerHTML = `<span class="status-dot ${this.app.isTeamReadyForFinal() ? "dot-green" : "dot-amber"}"></span><span>Read-only · Locked</span>`;
+        } else {
+          badge.innerHTML = `<span class="status-dot ${this.dirty ? "dot-amber" : "dot-green"}"></span><span>${this.dirty ? "Unsaved draft" : "Saved"}</span>`;
+        }
       }
       const lineCountEl = document.getElementById("ide-line-count");
       if (lineCountEl) {
@@ -845,6 +858,44 @@ drone.set_motor_commands(*cmds)
       }
     }
 
+    syncLockState() {
+      if (!this.app) return;
+      const locked = this.app.isTeamSubmissionLocked();
+      const drones = this.app.teamDrones || [];
+      const atCap = drones.length >= this.app.getMaxDrones();
+
+      if (this.cm) {
+        this.cm.setOption("readOnly", locked);
+      }
+      if (this.fallbackTextarea) {
+        this.fallbackTextarea.readOnly = locked;
+      }
+
+      const wrap = document.getElementById("ide-lock-banner-wrap");
+      if (wrap) {
+        wrap.innerHTML = this.app.renderSubmissionBanner();
+      }
+
+      const disableIds = [
+        "example-picker",
+        "ide-upload-btn",
+        "ide-revert-btn",
+        "ide-reset-btn",
+        "ide-save-btn",
+        "ide-apply-all-btn",
+        "ide-save-run-btn",
+      ];
+      disableIds.forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.disabled = locked;
+      });
+      const addBtn = document.getElementById("ide-add-drone-btn");
+      if (addBtn) {
+        addBtn.disabled = locked || atCap;
+      }
+      this._updateStatusBar();
+    }
+
     syncDronePicker(switchIfMissing = false) {
       if (!this.app) return;
       const drones = this.app.teamDrones || [];
@@ -871,10 +922,13 @@ drone.set_motor_commands(*cmds)
 
       const addBtn = document.getElementById("ide-add-drone-btn");
       if (addBtn) {
-        addBtn.disabled = atCap;
-        addBtn.title = atCap
-          ? `Fleet limit reached (${this.app.plural(maxDrones, "drone")})`
-          : "Add a drone to your team fleet";
+        const locked = this.app.isTeamSubmissionLocked();
+        addBtn.disabled = locked || atCap;
+        addBtn.title = locked
+          ? "Submission locked for Final arena"
+          : atCap
+            ? `Fleet limit reached (${this.app.plural(maxDrones, "drone")})`
+            : "Add a drone to your team fleet";
       }
 
       const applyAllBtn = document.getElementById("ide-apply-all-btn");
@@ -910,6 +964,10 @@ drone.set_motor_commands(*cmds)
 
     loadExample(fname) {
       if (!fname || !this.app || !this.app.examples[fname]) return;
+      if (this.app.isTeamSubmissionLocked()) {
+        this.app.toast("Submission is locked — unlock to edit code", "error");
+        return;
+      }
       this.setCode(this.app.examples[fname], true);
       this.validateRes = null;
       this.app.uiState.codeCheck = null;
@@ -984,6 +1042,13 @@ drone.set_motor_commands(*cmds)
 
     async save(applyToAll = false) {
       if (!this.app) return false;
+      if (this.app.isTeamSubmissionLocked()) {
+        this.app.toast(
+          this.app.isGlobalFreeze() ? "Submissions are frozen by the host" : "Team submission is locked — unlock to save changes",
+          "error"
+        );
+        return false;
+      }
       const code = this.getCode();
       const drones = this.app.teamDrones || [];
       const found = drones.find((d) => d.drone_id === this.activeDroneId) || drones[0];

@@ -822,6 +822,150 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
                     break
             self.assertTrue(got_pong)
 
+    async def test_team_final_submission_freeze_validation_and_host_lock(self):
+        import sqlite3
+        import tempfile
+        from dronesim.competition.database import HackathonDatabase
+
+        # 0. Verify idempotent SQLite migration on a legacy teams table missing submission columns
+        with tempfile.TemporaryDirectory() as td:
+            legacy_path = os.path.join(td, "legacy.db")
+            conn = sqlite3.connect(legacy_path)
+            conn.execute(
+                """
+                CREATE TABLE teams (
+                    team_id TEXT PRIMARY KEY,
+                    name TEXT UNIQUE NOT NULL,
+                    invite_code TEXT UNIQUE NOT NULL,
+                    owner_user_id TEXT NOT NULL,
+                    created_at REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                "INSERT INTO teams (team_id, name, invite_code, owner_user_id, created_at) VALUES (?, ?, ?, ?, ?)",
+                ("team_legacy", "Legacy Crew", "ABC123", "usr_1", 1000.0),
+            )
+            conn.commit()
+            conn.close()
+
+            migrated_db = HackathonDatabase(legacy_path)
+            legacy_team = migrated_db.get_team("team_legacy")
+            self.assertIsNotNone(legacy_team)
+            self.assertFalse(legacy_team["ready_for_final"])
+            self.assertFalse(legacy_team["submission_locked"])
+            self.assertIsNone(legacy_team["submitted_at"])
+
+        # 1. Register participant & create team
+        u = await self._register("submit_pilot")
+        hu = {"Authorization": f"Bearer {u['token']}"}
+        team = (await (await self.client.post("/api/teams/create", json={"name": "Finalists"}, headers=hu)).json())["team"]
+        tid = team["team_id"]
+        self.assertFalse(team["ready_for_final"])
+        self.assertFalse(team["submission_locked"])
+
+        drones = (await (await self.client.get("/api/team/drones", headers=hu)).json())["drones"]
+        cfg = drones[0]["config"]
+        valid_code = drones[0]["code"]
+
+        # 2. Save forbidden sandbox code -> submit for Final MUST fail with 400
+        bad_code = "import os\ndef step(drone):\n    pass\n"
+        r_bad = await self.client.post("/api/team/drones", json={"config": cfg, "code": bad_code}, headers=hu)
+        self.assertEqual(r_bad.status, 200)
+        r_sub_fail = await self.client.post("/api/team/submission", json={"ready": True, "lock": True}, headers=hu)
+        self.assertEqual(r_sub_fail.status, 400)
+        sub_fail_body = await r_sub_fail.json()
+        self.assertIn("Cannot submit", sub_fail_body["error"])
+        self.assertTrue(len(sub_fail_body.get("errors", [])) >= 1)
+
+        # 3. Restore valid code -> submit for Final succeeds, locks team, and pushes live to Host Monitor
+        r_fix = await self.client.post("/api/team/drones", json={"config": cfg, "code": valid_code}, headers=hu)
+        self.assertEqual(r_fix.status, 200)
+
+        host = await self._login("host", "host123")
+        hh = {"Authorization": f"Bearer {host['token']}"}
+        async with self.client.ws_connect("/ws/host/monitor") as ws_host:
+            await ws_host.send_json({"type": "auth", "token": host["token"]})
+            await asyncio.wait_for(ws_host.receive_json(), timeout=2.0)  # auth_ok
+            await asyncio.wait_for(ws_host.receive_json(), timeout=3.0)  # initial snapshot
+
+            r_sub = await self.client.post("/api/team/submission", json={"ready": True, "lock": True}, headers=hu)
+            self.assertEqual(r_sub.status, 200)
+            sub_body = await r_sub.json()
+            self.assertTrue(sub_body["team"]["ready_for_final"])
+            self.assertTrue(sub_body["team"]["submission_locked"])
+            self.assertEqual(sub_body["team"]["submitted_by"], "submit_pilot")
+            self.assertIsNotNone(sub_body["team"]["submitted_at"])
+
+            # Verify live Host Monitor snapshot reflects ready_for_final immediately
+            saw_ready = False
+            for _ in range(8):
+                m = await asyncio.wait_for(ws_host.receive_json(), timeout=3.0)
+                if m.get("type") == "host_snapshot":
+                    match = next((r for r in m["data"]["rooms"] if r["team"]["team_id"] == tid), None)
+                    if match and match["team"]["ready_for_final"]:
+                        saw_ready = True
+                        break
+            self.assertTrue(saw_ready, "Host Monitor WS should broadcast ready_for_final status immediately")
+
+        # 4. While locked, editing or deleting drones returns 423 Locked, while practice sim still works
+        r_edit_blocked = await self.client.post(
+            "/api/team/drones", json={"config": cfg, "code": valid_code}, headers=hu
+        )
+        self.assertEqual(r_edit_blocked.status, 423)
+        r_del_blocked = await self.client.delete(f"/api/team/drones/{cfg['drone_id']}", headers=hu)
+        self.assertEqual(r_del_blocked.status, 423)
+        r_sim_ok = await self.client.get("/api/sim/state", headers=hu)
+        self.assertEqual(r_sim_ok.status, 200)
+
+        # 5. Participant unlocks while global freeze is OFF -> edits work again
+        r_unlock = await self.client.post("/api/team/submission", json={"ready": False, "lock": False}, headers=hu)
+        self.assertEqual(r_unlock.status, 200)
+        un_body = await r_unlock.json()
+        self.assertFalse(un_body["team"]["ready_for_final"])
+        self.assertFalse(un_body["team"]["submission_locked"])
+
+        r_edit_ok = await self.client.post(
+            "/api/team/drones", json={"config": cfg, "code": valid_code}, headers=hu
+        )
+        self.assertEqual(r_edit_ok.status, 200)
+
+        # Re-submit before host global freeze
+        r_sub2 = await self.client.post("/api/team/submission", json={"ready": True, "lock": True}, headers=hu)
+        self.assertEqual(r_sub2.status, 200)
+
+        # 6. Host enables global freeze (submissions_locked=True) -> blocks edits AND participant unlock (423)
+        r_freeze = await self.client.post(
+            "/api/host/settings", json={"submissions_locked": True}, headers=hh
+        )
+        self.assertEqual(r_freeze.status, 200)
+        self.assertTrue((await r_freeze.json())["settings"]["submissions_locked"])
+
+        r_unlock_frozen = await self.client.post(
+            "/api/team/submission", json={"ready": False, "lock": False}, headers=hu
+        )
+        self.assertEqual(r_unlock_frozen.status, 423)
+        r_edit_frozen = await self.client.post(
+            "/api/team/drones", json={"config": cfg, "code": valid_code}, headers=hu
+        )
+        self.assertEqual(r_edit_frozen.status, 423)
+
+        # 7. Host per-team override works even during global freeze; host unfreeze restores participant editing
+        r_host_override = await self.client.post(
+            f"/api/host/room/{tid}/submission", json={"ready": False, "lock": False}, headers=hh
+        )
+        self.assertEqual(r_host_override.status, 200)
+        self.assertFalse((await r_host_override.json())["team"]["ready_for_final"])
+
+        r_unfreeze = await self.client.post(
+            "/api/host/settings", json={"submissions_locked": False}, headers=hh
+        )
+        self.assertEqual(r_unfreeze.status, 200)
+        r_edit_after = await self.client.post(
+            "/api/team/drones", json={"config": cfg, "code": valid_code}, headers=hu
+        )
+        self.assertEqual(r_edit_after.status, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

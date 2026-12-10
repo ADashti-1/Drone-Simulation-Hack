@@ -476,21 +476,30 @@ class RoomManager:
         merged.update(new_settings_dict)
         self.settings = CompetitionSettings.from_dict(merged)
         self.db.save_competition_settings(self.settings.competition_id, self.settings.to_dict())
+        patch_keys = set(new_settings_dict.keys())
+        if patch_keys == {"submissions_locked"}:
+            action = "freeze_submissions" if self.settings.submissions_locked else "unfreeze_submissions"
+            detail = "Froze all team submissions for Final Arena" if self.settings.submissions_locked else "Unfroze team submissions"
+            self.db.add_audit_log(actor, action, detail)
+            return self.settings
+
         self.db.add_audit_log(
             actor,
             "update_settings",
-            f"Track={self.settings.track}, duration={self.settings.duration_s}s, seed={self.settings.seed}",
+            f"Track={self.settings.track}, duration={self.settings.duration_s}s, seed={self.settings.seed}, frozen={self.settings.submissions_locked}",
         )
-        self._thumb_cache.clear()
-        for room in list(self.rooms.values()):
-            if room.session.status in ("idle", "completed", "stopped", "error"):
-                room.session.reset(self.settings)
-                room.result_recorded = False
-                room.mark_dirty()
-        if self.final_arena and self.final_arena.session.status in ("idle", "completed", "stopped", "error"):
-            self.final_arena.session.reset(self.settings)
-            self.final_arena.result_recorded = False
-            self.final_arena.mark_dirty()
+        non_sim_keys = {"submissions_locked", "name", "max_teams", "max_team_size"}
+        if any(k not in non_sim_keys for k in patch_keys):
+            self._thumb_cache.clear()
+            for room in list(self.rooms.values()):
+                if room.session.status in ("idle", "completed", "stopped", "error"):
+                    room.session.reset(self.settings)
+                    room.result_recorded = False
+                    room.mark_dirty()
+            if self.final_arena and self.final_arena.session.status in ("idle", "completed", "stopped", "error"):
+                self.final_arena.session.reset(self.settings)
+                self.final_arena.result_recorded = False
+                self.final_arena.mark_dirty()
         return self.settings
 
     def broadcast_all_event(self, event: str, data: Optional[Dict[str, Any]] = None) -> None:

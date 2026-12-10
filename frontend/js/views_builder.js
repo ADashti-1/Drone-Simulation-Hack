@@ -172,6 +172,7 @@ window.ViewsBuilder = {
     const drones = app.teamDrones || [];
     const maxDrones = app.getMaxDrones();
     const atCap = drones.length >= maxDrones;
+    const locked = app.isTeamSubmissionLocked();
     const sensors = cfg.sensors || [];
     const wiring = cfg.wiring || [];
     const wireValid = rep.wiring_status && rep.wiring_status.valid;
@@ -185,6 +186,7 @@ window.ViewsBuilder = {
 
     return `
       <div class="stack">
+        ${app.renderSubmissionBanner()}
         <div class="panel panel-compact row-between">
           <div class="row">
             <label class="sr-only" for="builder-drone-picker">Select drone</label>
@@ -192,17 +194,17 @@ window.ViewsBuilder = {
               ${drones.map((d) => `<option value="${app.esc(d.drone_id)}" ${d.drone_id === cfg.drone_id ? "selected" : ""}>${app.esc(d.config.name)}</option>`).join("")}
             </select>
             <span class="meta-text">${drones.length} / ${maxDrones}</span>
-            <button type="button" class="btn btn-sm btn-outline" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
-            ${drones.length > 1 ? `<button type="button" class="btn btn-sm btn-ghost" title="Remove selected drone" data-team-delete="${app.esc(cfg.drone_id)}">Remove</button>` : ""}
+            <button type="button" class="btn btn-sm btn-outline" ${atCap || locked ? "disabled" : ""} title="${locked ? "Submission locked for Final arena" : atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
+            ${drones.length > 1 ? `<button type="button" class="btn btn-sm btn-ghost" ${locked ? "disabled" : ""} title="${locked ? "Submission locked for Final arena" : "Remove selected drone"}" data-team-delete="${app.esc(cfg.drone_id)}">Remove</button>` : ""}
             <span class="toolbar-sep" aria-hidden="true"></span>
-            <input class="input input-name" aria-label="Drone name" value="${app.esc(cfg.name)}" placeholder="Drone name" onchange="App.updateBuilderField('name', this.value)" />
-            <input type="color" class="color-swatch-input" aria-label="Drone color" value="${app.esc(cfg.color_hex || "#38bdf8")}" onchange="App.updateBuilderField('color_hex', this.value)" />
+            <input class="input input-name" aria-label="Drone name" ${locked ? "disabled" : ""} value="${app.esc(cfg.name)}" placeholder="Drone name" onchange="App.updateBuilderField('name', this.value)" />
+            <input type="color" class="color-swatch-input" aria-label="Drone color" ${locked ? "disabled" : ""} value="${app.esc(cfg.color_hex || "#38bdf8")}" onchange="App.updateBuilderField('color_hex', this.value)" />
           </div>
           <div class="row">
-            <button type="button" class="btn btn-sm btn-outline" onclick="App.loadPreset('track_a')">5" Track A</button>
-            <button type="button" class="btn btn-sm btn-outline" onclick="App.loadPreset('track_b')">7" Track B</button>
-            <button type="button" class="btn btn-sm btn-outline" onclick="App.loadPreset('micro')">3" Micro</button>
-            <button type="button" class="btn btn-sm btn-primary" onclick="App.saveCurrentDrone()">Save build</button>
+            <button type="button" class="btn btn-sm btn-outline" ${locked ? "disabled" : ""} onclick="App.loadPreset('track_a')">5" Track A</button>
+            <button type="button" class="btn btn-sm btn-outline" ${locked ? "disabled" : ""} onclick="App.loadPreset('track_b')">7" Track B</button>
+            <button type="button" class="btn btn-sm btn-outline" ${locked ? "disabled" : ""} onclick="App.loadPreset('micro')">3" Micro</button>
+            <button type="button" class="btn btn-sm btn-primary" ${locked ? "disabled" : ""} title="${locked ? "Unlock team submission before saving changes" : "Save drone hardware build"}" onclick="App.saveCurrentDrone()">Save build</button>
           </div>
         </div>
 
@@ -346,9 +348,11 @@ window.ViewsBuilder = {
     const sensors = cfg.sensors || [];
     const rep = app.editingValidation || {};
     const specs = rep.specs || {};
+    const locked = app.isTeamSubmissionLocked();
 
     return `
       <div class="stack">
+        ${app.renderSubmissionBanner()}
         <div class="panel panel-compact row-between">
           <div class="row">
             <span class="panel-title">Sensors · ${app.esc(cfg.name)}</span>
@@ -357,8 +361,8 @@ window.ViewsBuilder = {
             <span class="meta-text">Mass ${((specs.sensors_mass_kg || 0) * 1000).toFixed(0)} g</span>
           </div>
           <div class="row">
-            <button type="button" class="btn btn-sm btn-outline" onclick="App.applyRecommendedWiring()">Update wiring</button>
-            <button type="button" class="btn btn-sm btn-primary" onclick="App.saveCurrentDrone()">Save sensors</button>
+            <button type="button" class="btn btn-sm btn-outline" ${locked ? "disabled" : ""} onclick="App.applyRecommendedWiring()">Update wiring</button>
+            <button type="button" class="btn btn-sm btn-primary" ${locked ? "disabled" : ""} onclick="App.saveCurrentDrone()">Save sensors</button>
           </div>
         </div>
 
@@ -381,7 +385,7 @@ window.ViewsBuilder = {
                       <strong>${app.esc(spec.name || s.sensor_id)}</strong>
                       <span class="meta-text">${app.esc(spec.interface || "")} · ${((spec.mass_kg || 0) * 1000).toFixed(0)} g</span>
                     </div>
-                    <button type="button" class="btn btn-xs btn-danger" onclick="App.removeSensor(${idx})">Remove</button>
+                    <button type="button" class="btn btn-xs btn-danger" ${locked ? "disabled" : ""} onclick="App.removeSensor(${idx})">Remove</button>
                   </div>
                   <div class="grid-4-tight mt-2">
                     <div><label class="field-label field-label-inline">Mount</label><input class="input input-sm mono mt-1" value="${app.esc(s.mount_name)}" onchange="App.updateSensorField(${idx}, 'mount_name', this.value)" /></div>
@@ -421,7 +425,7 @@ window.ViewsBuilder = {
                       ${app.esc(spec.interface)} · ${(spec.mass_kg * 1000).toFixed(0)} g · ${spec.power_w} W · Load ${spec.compute_load} · ${spec.sample_rate_hz} Hz
                     </div>
                   </div>
-                  <button type="button" class="btn btn-sm btn-secondary" data-add-sensor="${app.esc(spec.id)}">+ Add</button>
+                  <button type="button" class="btn btn-sm btn-secondary" ${locked ? "disabled" : ""} data-add-sensor="${app.esc(spec.id)}">+ Add</button>
                 </div>
               `).join("")}
             </div>

@@ -12,9 +12,13 @@ window.ViewsCore = {
     const serverUrl = window.ApiClient.getDisplayServerUrl();
     const serverVer = window.ApiClient.serverInfo && window.ApiClient.serverInfo.version;
     const isTrackB = comp.track === "track_b";
+    const locked = app.isTeamSubmissionLocked();
+    const globalFreeze = app.isGlobalFreeze();
+    const ready = app.isTeamReadyForFinal();
 
     return `
       <div class="stack">
+        ${app.renderSubmissionBanner()}
         <div class="grid-4">
           <div class="kpi">
             <div class="kpi-label">Active track</div>
@@ -31,7 +35,7 @@ window.ViewsCore = {
           <div class="kpi">
             <div class="kpi-label">Fleet status</div>
             <div class="kpi-value ${validCount === drones.length && drones.length > 0 ? "text-green" : "text-amber"}">${validCount}/${drones.length}</div>
-            <div class="kpi-sub">Validated drone builds</div>
+            <div class="kpi-sub">${ready ? "Ready for Final · Locked" : globalFreeze ? "Frozen by host" : "Validated drone builds"}</div>
           </div>
           <div class="kpi">
             <div class="kpi-label">Server connection</div>
@@ -48,7 +52,14 @@ window.ViewsCore = {
                 ${team ? `<span class="meta-text">${drones.length} / ${maxDrones}</span>` : ""}
               </div>
               <div class="row">
-                ${team ? `<button type="button" class="btn btn-sm btn-secondary" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>` : ""}
+                ${team ? (
+                  globalFreeze
+                    ? `<span class="status-indicator"><span class="status-dot ${ready ? "dot-green" : "dot-amber"}"></span><span>${ready ? "Submitted" : "Frozen"}</span></span>`
+                    : (ready
+                        ? `<button type="button" class="btn btn-sm btn-outline" onclick="App.setTeamSubmission(false, false)">Unlock to edit</button>`
+                        : `<button type="button" class="btn btn-sm btn-secondary" onclick="App.setTeamSubmission(true, true)">Submit for Final</button>`)
+                ) : ""}
+                ${team ? `<button type="button" class="btn btn-sm btn-secondary" ${atCap || locked ? "disabled" : ""} title="${locked ? "Unlock team submission before adding drones" : atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>` : ""}
                 <button type="button" class="btn btn-sm btn-outline" onclick="App.navigate('team')">Manage fleet</button>
                 <button type="button" class="btn btn-sm btn-primary" onclick="App.navigate('sim')">Open Simulation Lab</button>
               </div>

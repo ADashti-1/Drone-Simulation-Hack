@@ -116,6 +116,8 @@ window.ViewsHost = {
     const finalInfo = ov.final_arena;
     const selectedFinal = app.uiState.finalArenaSelection || new Set();
     const errTotal = rooms.reduce((a, r) => a + (r.active_errors || 0), 0);
+    const readyCount = rooms.filter((r) => r.team && r.team.ready_for_final).length;
+    const frozen = Boolean(s.submissions_locked);
 
     return `
       <div class="stack">
@@ -124,7 +126,7 @@ window.ViewsHost = {
           <div class="kpi">
             <div class="kpi-label">Registered teams</div>
             <div id="host-kpi-teams" class="kpi-value">${ov.teams_count}</div>
-            <div id="host-kpi-users" class="kpi-sub">${app.plural(ov.users_count, "user")}</div>
+            <div id="host-kpi-users" class="kpi-sub">${app.plural(ov.users_count, "user")} · ${readyCount} ready</div>
           </div>
           <div class="kpi">
             <div class="kpi-label">Active track</div>
@@ -159,6 +161,7 @@ window.ViewsHost = {
               <div class="row-tight">
                 <button type="button" class="btn btn-xs btn-active" data-host-filter="all" aria-pressed="true" onclick="HostMonitor.setFilter('all')">All</button>
                 <button type="button" class="btn btn-xs btn-outline" data-host-filter="running" aria-pressed="false" onclick="HostMonitor.setFilter('running')">Running</button>
+                <button type="button" class="btn btn-xs btn-outline" data-host-filter="ready" aria-pressed="false" onclick="HostMonitor.setFilter('ready')">Ready</button>
                 <button type="button" class="btn btn-xs btn-outline" data-host-filter="errors" aria-pressed="false" onclick="HostMonitor.setFilter('errors')">Errors</button>
               </div>
               <span class="toolbar-sep" aria-hidden="true"></span>
@@ -182,8 +185,19 @@ window.ViewsHost = {
         <!-- Final Arena Control -->
         <div class="panel stack-sm">
           <div class="panel-header">
-            <span class="panel-title">Final arena control</span>
             <div class="row">
+              <span class="panel-title">Final arena control</span>
+              <span id="host-ready-summary" class="meta-text">${readyCount} / ${rooms.length} ready</span>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <span id="host-freeze-indicator" class="status-indicator">
+                <span class="status-dot ${frozen ? "dot-amber" : "dot-green"}"></span>
+                <span>${frozen ? "Submissions frozen" : "Submissions open"}</span>
+              </span>
+            </div>
+            <div class="row">
+              <button id="host-freeze-btn" type="button" class="btn btn-sm ${frozen ? "btn-danger" : "btn-outline"}" onclick="App.hostToggleGlobalFreeze()">${frozen ? "Unfreeze all" : "Freeze all"}</button>
+              <button id="host-select-ready-btn" type="button" class="btn btn-sm btn-outline" onclick="App.hostSelectAllReadyTeams()">Select ready</button>
+              <span class="toolbar-sep" aria-hidden="true"></span>
               <button type="button" class="btn btn-sm btn-primary" onclick="App.hostLoadFinalArena()">Load selected teams</button>
               <button type="button" class="btn btn-sm btn-secondary" onclick="App.hostFinalControl('start')">Start final</button>
               <button type="button" class="btn btn-sm btn-outline" onclick="App.hostFinalControl('pause')">Pause</button>
@@ -195,11 +209,13 @@ window.ViewsHost = {
             <span class="text-secondary text-sm">Select 1 or more teams</span>
             ${rooms.map((r) => {
               const checked = selectedFinal.has(r.team.team_id);
+              const isReady = Boolean(r.team && r.team.ready_for_final);
               return `
                 <label class="wiring-node checkbox-label">
                   <input type="checkbox" class="final-team-cb" value="${app.esc(r.team.team_id)}" ${checked ? "checked" : ""}
                          onchange="App.toggleFinalArenaTeam(this.value, this.checked)" />
-                  ${app.esc(r.team.name)} (${r.drone_count})
+                  <span class="status-dot ${isReady ? "dot-green" : "dot-muted"}" title="${isReady ? "Ready for Final" : "Not submitted"}"></span>
+                  ${app.esc(r.team.name)} (${r.drone_count})${isReady ? " · Ready" : ""}
                 </label>
               `;
             }).join("") || `<span class="text-muted-sm">No teams registered yet</span>`}
@@ -224,6 +240,7 @@ window.ViewsHost = {
                   <th>Members</th>
                   <th class="num-col">Drones</th>
                   <th class="num-col">Code</th>
+                  <th>Submission</th>
                   <th>Status</th>
                   <th class="num-col">Time</th>
                   <th class="num-col">Score</th>

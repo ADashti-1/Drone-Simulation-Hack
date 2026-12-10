@@ -168,6 +168,7 @@ def _validate_settings_patch(body: Dict[str, Any]) -> Dict[str, Any]:
         "object_place_under_tables",
         "object_grouped",
         "object_partially_obscured",
+        "submissions_locked",
     }
 
     for k, v in body.items():
@@ -343,6 +344,7 @@ def create_app(
             "camera_render": rm.enable_camera_render,
             "max_drones_per_team": rm.settings.max_drones_per_team,
             "permitted_libraries": list(rm.settings.permitted_libraries),
+            "submissions_locked": rm.settings.submissions_locked,
             "active_rooms": active_rooms,
             "uptime_s": round(time.monotonic() - started_at, 2),
         })
@@ -400,7 +402,7 @@ def create_app(
     async def auth_me(req: web.Request) -> web.Response:
         user = _require_user(req)
         team = db.get_team(user["team_id"]) if user.get("team_id") else None
-        return web.json_response({**user, "team": team})
+        return web.json_response({**user, "team": team, "submissions_locked": rm.settings.submissions_locked})
 
     # ------------------------------------------------------------------
     # TEAMS (CREATE / JOIN / LEAVE / VIEW)
@@ -450,7 +452,102 @@ def create_app(
                 "status": rm.rooms[tid].session.status,
                 "viewers": rm.rooms[tid].viewer_names(),
             }
-        return web.json_response({"team": team, "drones": drones, "room": room_info})
+        return web.json_response({
+            "team": team,
+            "drones": drones,
+            "room": room_info,
+            "submissions_locked": rm.settings.submissions_locked,
+        })
+
+    def _team_edit_lock_error(tid: str) -> Optional[str]:
+        if rm.settings.submissions_locked:
+            return "Submissions are frozen by the host for Final Arena. Wait for the host to unfreeze before editing."
+        team = db.get_team(tid)
+        if team and team.get("submission_locked"):
+            return "Team submission is locked for Final Arena. Unlock your submission before editing drones or code."
+        return None
+
+    def _validate_team_fleet_for_final(tid: str) -> Tuple[bool, List[str], List[Dict[str, Any]]]:
+        drones = rm.ensure_team_has_default_drone(tid)
+        if not drones:
+            return False, ["Team has no configured drones."], []
+        errors: List[str] = []
+        checks: List[Dict[str, Any]] = []
+        restrictions = rm.settings.to_hardware_restrictions()
+        for item in drones:
+            did = str(item["drone_id"])
+            rep = validate_drone_config(DroneConfig.from_dict(item["config"]), restrictions=restrictions)
+            code_str = str(item.get("code") or "")
+            code_violations: List[str] = []
+            if not code_str.strip():
+                code_violations = ["Autonomy script is empty."]
+            else:
+                code_violations, _ = _validate_code_with_diagnostics(code_str, rm.settings.permitted_libraries)
+            hw_errors = list(rep.errors)
+            for err in hw_errors:
+                errors.append(f"{did} hardware: {err}")
+            for cv in code_violations:
+                errors.append(f"{did} code: {cv}")
+            checks.append({
+                "drone_id": did,
+                "hardware_valid": rep.valid,
+                "hardware_errors": hw_errors,
+                "code_valid": len(code_violations) == 0,
+                "code_violations": code_violations,
+            })
+        return len(errors) == 0, errors, checks
+
+    async def team_submission(req: web.Request) -> web.Response:
+        user = _require_user(req)
+        tid = _require_team(user)
+        body = await _read_json(req)
+        if rm.settings.submissions_locked:
+            return web.json_response(
+                {
+                    "error": "Submissions are frozen by the host for Final Arena and cannot be changed right now.",
+                    "locked": True,
+                    "global_freeze": True,
+                },
+                status=423,
+            )
+
+        ready = bool(body.get("ready", True))
+        lock = bool(body.get("lock", ready))
+        if ready:
+            ok, errors, checks = _validate_team_fleet_for_final(tid)
+            if not ok:
+                return web.json_response(
+                    {
+                        "error": f"Cannot submit for Final Arena — {errors[0]}",
+                        "errors": errors,
+                        "fleet_checks": checks,
+                    },
+                    status=400,
+                )
+
+        updated_team = db.set_team_submission(
+            tid,
+            ready_for_final=ready,
+            submission_locked=lock,
+            actor=user["username"] if ready else None,
+        )
+        if not updated_team:
+            return web.json_response({"error": "Team not found"}, status=404)
+
+        action = "team_submit_final" if ready else "team_unlock_submission"
+        detail = f"Marked ready={ready}, locked={lock}"
+        db.add_audit_log(user["username"], action, detail, tid)
+        rm.broadcast_room_event(
+            tid,
+            "submission_updated",
+            {"team": updated_team, "submissions_locked": rm.settings.submissions_locked},
+        )
+        rm.notify_host_monitors(tid)
+        return web.json_response({
+            "ok": True,
+            "team": updated_team,
+            "submissions_locked": rm.settings.submissions_locked,
+        })
 
     # ------------------------------------------------------------------
     # HARDWARE CATALOG, DRONE BUILDER, VALIDATION, EXAMPLES
@@ -495,6 +592,12 @@ def create_app(
     async def team_drones_save(req: web.Request) -> web.Response:
         user = _require_user(req)
         tid = _require_team(user)
+        lock_err = _team_edit_lock_error(tid)
+        if lock_err:
+            return web.json_response(
+                {"error": lock_err, "locked": True, "global_freeze": rm.settings.submissions_locked},
+                status=423,
+            )
         body = await _read_json(req)
         if "config" not in body:
             return web.json_response({"error": "Missing 'config' object"}, status=400)
@@ -587,6 +690,12 @@ def create_app(
     async def team_drones_delete(req: web.Request) -> web.Response:
         user = _require_user(req)
         tid = _require_team(user)
+        lock_err = _team_edit_lock_error(tid)
+        if lock_err:
+            return web.json_response(
+                {"error": lock_err, "locked": True, "global_freeze": rm.settings.submissions_locked},
+                status=423,
+            )
         did = req.match_info["drone_id"]
         existing = db.get_team_drones(tid)
         if not any(d["drone_id"] == did for d in existing):
@@ -1011,6 +1120,46 @@ def create_app(
         status_code, payload = await _execute_room_action(tid, action, host, audit_prefix="host_room")
         return web.json_response(payload, status=status_code)
 
+    async def host_room_submission(req: web.Request) -> web.Response:
+        host = _require_host(req)
+        tid = req.match_info["team_id"]
+        existing = db.get_team(tid)
+        if not existing:
+            return web.json_response({"error": "Team not found"}, status=404)
+        body = await _read_json(req)
+        new_ready = bool(body["ready"]) if "ready" in body else bool(existing.get("ready_for_final", False))
+        if "lock" in body:
+            new_lock = bool(body["lock"])
+        elif "ready" in body:
+            new_lock = new_ready
+        else:
+            new_lock = bool(existing.get("submission_locked", False))
+
+        updated_team = db.set_team_submission(
+            tid,
+            ready_for_final=new_ready,
+            submission_locked=new_lock,
+            actor=host["username"] if new_ready else None,
+        )
+        assert updated_team is not None
+        db.add_audit_log(
+            host["username"],
+            "host_team_submission",
+            f"Host set team {updated_team['name']} ready={new_ready}, locked={new_lock}",
+            tid,
+        )
+        rm.broadcast_room_event(
+            tid,
+            "submission_updated",
+            {"team": updated_team, "submissions_locked": rm.settings.submissions_locked},
+        )
+        rm.notify_host_monitors(tid)
+        return web.json_response({
+            "ok": True,
+            "team": updated_team,
+            "submissions_locked": rm.settings.submissions_locked,
+        })
+
     async def host_room_inspect(req: web.Request) -> web.Response:
         _require_host(req)
         tid = req.match_info["team_id"]
@@ -1307,6 +1456,7 @@ def create_app(
     app.router.add_post("/api/teams/join", team_join)
     app.router.add_post("/api/teams/leave", team_leave)
     app.router.add_get("/api/teams/mine", team_mine)
+    app.router.add_post("/api/team/submission", team_submission)
 
     app.router.add_get("/api/catalog", get_catalog)
     app.router.add_get("/api/examples", get_examples)
@@ -1327,6 +1477,7 @@ def create_app(
     app.router.add_get("/api/host/settings", host_settings_get)
     app.router.add_post("/api/host/settings", host_settings_update)
     app.router.add_post("/api/host/room/{team_id}/control", host_room_control)
+    app.router.add_post("/api/host/room/{team_id}/submission", host_room_submission)
     app.router.add_get("/api/host/room/{team_id}/inspect", host_room_inspect)
     app.router.add_get("/ws/host/monitor", ws_host_monitor)
     app.router.add_post("/api/host/final-arena/load", host_final_load)

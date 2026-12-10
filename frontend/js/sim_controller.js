@@ -222,9 +222,19 @@ window.SimController = (function () {
     syncFleetHeader() {
       if (!this.app) return;
       const isTeamRoom = this.app.isTeamSimRoom();
+      const locked = isTeamRoom && this.app.isTeamSubmissionLocked();
       const drones = this.app.teamDrones || [];
       const maxDrones = this.app.getMaxDrones();
       const count = isTeamRoom ? drones.length : Object.keys((this.app.simTelemetry && this.app.simTelemetry.drones) || {}).length;
+
+      const lockWrap = document.getElementById("sim-lock-banner-wrap");
+      if (lockWrap) {
+        const nextHtml = isTeamRoom ? this.app.renderSubmissionBanner() : "";
+        if (lockWrap.dataset.prevHtml !== nextHtml) {
+          lockWrap.dataset.prevHtml = nextHtml;
+          lockWrap.innerHTML = nextHtml;
+        }
+      }
 
       const countEl = document.getElementById("sim-fleet-count");
       if (countEl) {
@@ -234,20 +244,24 @@ window.SimController = (function () {
       const addBtn = document.getElementById("sim-add-drone-btn");
       if (addBtn && isTeamRoom) {
         const atCap = drones.length >= maxDrones;
-        addBtn.disabled = atCap;
-        addBtn.title = atCap
-          ? `Fleet limit reached (${this.app.plural(maxDrones, "drone")})`
-          : "Add a drone to your team fleet";
+        addBtn.disabled = locked || atCap;
+        addBtn.title = locked
+          ? "Submission locked for Final arena"
+          : atCap
+            ? `Fleet limit reached (${this.app.plural(maxDrones, "drone")})`
+            : "Add a drone to your team fleet";
       }
 
       const applyAllBtn = document.getElementById("sim-apply-all-btn");
       if (applyAllBtn && isTeamRoom) {
         applyAllBtn.classList.toggle("hidden", drones.length < 2);
+        applyAllBtn.disabled = locked;
       }
 
       const editCodeBtn = document.getElementById("sim-edit-code-btn");
       if (editCodeBtn && isTeamRoom) {
         editCodeBtn.classList.toggle("hidden", drones.length < 1);
+        editCodeBtn.textContent = locked ? "View code" : "Edit code";
       }
     }
 
@@ -524,8 +538,9 @@ window.SimController = (function () {
       }
 
       const isTeamRoom = this.app.isTeamSimRoom();
+      const locked = isTeamRoom && this.app.isTeamSubmissionLocked();
       const teamIds = new Set((this.app.teamDrones || []).map((td) => td.drone_id));
-      const canRemove = isTeamRoom && (this.app.teamDrones || []).length > 1;
+      const canRemove = isTeamRoom && !locked && (this.app.teamDrones || []).length > 1;
       const keySig = `${droneIds.join("|")}::${canRemove ? "1" : "0"}::${Array.from(teamIds).join(",")}`;
 
       if (this._lastFleetKeys !== keySig) {

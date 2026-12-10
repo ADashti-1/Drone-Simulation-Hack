@@ -13,6 +13,7 @@ window.ViewsSim = {
 
     const maxDrones = app.getMaxDrones();
     const atCap = drones.length >= maxDrones;
+    const locked = app.isTeamSubmissionLocked();
     const activeId = app.uiState.ideDroneId || drones[0].drone_id;
     const active = drones.find((d) => d.drone_id === activeId) || drones[0];
     const examples = app.examples || {};
@@ -31,24 +32,26 @@ window.ViewsSim = {
               ${drones.map((d) => `<option value="${app.esc(d.drone_id)}" ${d.drone_id === active.drone_id ? "selected" : ""}>${app.esc(d.config.name)}</option>`).join("")}
             </select>
             <span id="ide-fleet-count" class="meta-text">${drones.length} / ${maxDrones}</span>
-            <button id="ide-add-drone-btn" type="button" class="btn btn-sm btn-outline" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
+            <button id="ide-add-drone-btn" type="button" class="btn btn-sm btn-outline" ${atCap || locked ? "disabled" : ""} title="${locked ? "Submission locked for Final arena" : atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
             <span class="toolbar-sep" aria-hidden="true"></span>
-            <select id="example-picker" class="input input-select-lg" aria-label="Load starter script" onchange="IdeWorkspace.loadExample(this.value)">
+            <select id="example-picker" class="input input-select-lg" aria-label="Load starter script" ${locked ? "disabled" : ""} onchange="IdeWorkspace.loadExample(this.value)">
               <option value="">Load example</option>
               ${Object.keys(examples).map((fname) => `<option value="${app.esc(fname)}">${app.esc(fname)}</option>`).join("")}
             </select>
-            <button type="button" class="btn btn-sm btn-outline" title="Upload local .py file" onclick="IdeWorkspace.triggerUpload()">Upload</button>
+            <button id="ide-upload-btn" type="button" class="btn btn-sm btn-outline" ${locked ? "disabled" : ""} title="Upload local .py file" onclick="IdeWorkspace.triggerUpload()">Upload</button>
             <button type="button" class="btn btn-sm btn-outline" title="Download script as .py" onclick="IdeWorkspace.downloadPy()">Download</button>
-            <button type="button" class="btn btn-sm btn-ghost" title="Revert unsaved draft to saved version" onclick="IdeWorkspace.revertToSaved()">Revert</button>
-            <button type="button" class="btn btn-sm btn-ghost" title="Reset editor to active track starter" onclick="IdeWorkspace.resetToTrackStarter()">Reset</button>
+            <button id="ide-revert-btn" type="button" class="btn btn-sm btn-ghost" ${locked ? "disabled" : ""} title="Revert unsaved draft to saved version" onclick="IdeWorkspace.revertToSaved()">Revert</button>
+            <button id="ide-reset-btn" type="button" class="btn btn-sm btn-ghost" ${locked ? "disabled" : ""} title="Reset editor to active track starter" onclick="IdeWorkspace.resetToTrackStarter()">Reset</button>
           </div>
           <div class="row">
             <button type="button" class="btn btn-sm btn-outline" title="Ctrl+Shift+V" onclick="IdeWorkspace.validate()">Validate</button>
-            <button type="button" class="btn btn-sm btn-secondary" title="Ctrl+S" onclick="IdeWorkspace.save(false)">Save</button>
-            <button id="ide-apply-all-btn" type="button" class="btn btn-sm btn-outline ${drones.length < 2 ? "hidden" : ""}" title="Save this script to every drone in your team fleet" onclick="IdeWorkspace.save(true)">Apply to all (${drones.length})</button>
-            <button type="button" class="btn btn-sm btn-primary" title="Ctrl+Enter — validate, save, and launch simulation" onclick="IdeWorkspace.saveAndRun()">Save &amp; run</button>
+            <button id="ide-save-btn" type="button" class="btn btn-sm btn-secondary" ${locked ? "disabled" : ""} title="Ctrl+S" onclick="IdeWorkspace.save(false)">Save</button>
+            <button id="ide-apply-all-btn" type="button" class="btn btn-sm btn-outline ${drones.length < 2 ? "hidden" : ""}" ${locked ? "disabled" : ""} title="Save this script to every drone in your team fleet" onclick="IdeWorkspace.save(true)">Apply to all (${drones.length})</button>
+            <button id="ide-save-run-btn" type="button" class="btn btn-sm btn-primary" ${locked ? "disabled" : ""} title="Ctrl+Enter — validate, save, and launch simulation" onclick="IdeWorkspace.saveAndRun()">Save &amp; run</button>
           </div>
         </div>
+
+        <div id="ide-lock-banner-wrap">${app.renderSubmissionBanner()}</div>
 
         <!-- Resizable Split Workspace -->
         <div id="ide-split-root" class="ide-split-root">
@@ -226,6 +229,7 @@ window.ViewsSim = {
 
         <div id="sim-stream-banner" class="info-banner hidden"></div>
         <div id="sim-error-banner" class="error-banner hidden"></div>
+        <div id="sim-lock-banner-wrap">${isTeamRoom ? app.renderSubmissionBanner() : ""}</div>
 
         <!-- Pending Restart Banner (shown when fleet changes during an active run) -->
         <div id="sim-fleet-pending-banner" class="fleet-pending-banner hidden" role="status">
@@ -405,9 +409,49 @@ window.ViewsSim = {
 
     const maxDrones = app.getMaxDrones();
     const atCap = drones.length >= maxDrones;
+    const locked = app.isTeamSubmissionLocked();
+    const globalFreeze = app.isGlobalFreeze();
+    const ready = app.isTeamReadyForFinal();
+    const invalidCount = drones.filter((d) => !(d.validation && d.validation.valid)).length;
+    const subTime = team.submitted_at ? app.formatSubmissionTime(team.submitted_at) : "";
+    const statusDot = ready ? "dot-green" : globalFreeze ? "dot-amber" : "dot-muted";
+    const statusText = globalFreeze
+      ? (ready ? "Submitted & frozen by host" : "Frozen by host · Not submitted")
+      : (ready ? "Ready for Final arena · Locked" : "Draft · Open for editing");
+    const subHint = globalFreeze
+      ? "The host has frozen all team submissions for Final arena — editing is paused until unfrozen"
+      : ready
+        ? `Locked for Final arena${team.submitted_by ? ` by ${team.submitted_by}` : ""}${subTime ? ` at ${subTime}` : ""} — hardware and Python scripts are frozen while you can still practice-run in Simulation Lab`
+        : (invalidCount > 0
+            ? `${app.plural(invalidCount, "drone")} currently have hardware build errors — fix them before submitting for Final arena`
+            : "Validate every drone's hardware and Python script, then lock your team submission when ready for Final arena");
 
     return `
       <div class="stack">
+        <!-- Final Arena Submission Control -->
+        <div class="panel panel-compact submission-panel ${ready ? "is-ready" : globalFreeze ? "is-frozen" : ""}">
+          <div class="submission-panel-main">
+            <div class="row">
+              <span class="panel-title">Final arena submission</span>
+              <span class="status-indicator">
+                <span class="status-dot ${statusDot}"></span>
+                <span>${app.esc(statusText)}</span>
+              </span>
+            </div>
+            <p class="text-secondary text-sm">${app.esc(subHint)}</p>
+          </div>
+          <div class="row">
+            ${globalFreeze ? `
+              <button type="button" class="btn btn-sm btn-outline" disabled title="Submissions are globally frozen by the host">Frozen by host</button>
+            ` : ready || locked ? `
+              <button id="team-unlock-submission-btn" type="button" class="btn btn-sm btn-outline" onclick="App.setTeamSubmission(false, false)">Unlock to edit</button>
+            ` : `
+              <button id="team-submit-final-btn" type="button" class="btn btn-sm btn-primary" onclick="App.setTeamSubmission(true, true)">Submit for Final</button>
+            `}
+            <button type="button" class="btn btn-sm btn-outline" onclick="App.navigate('sim')">Open Simulation Lab</button>
+          </div>
+        </div>
+
         <div class="grid-team">
           <div class="panel stack">
             <div class="panel-header">
@@ -446,7 +490,7 @@ window.ViewsSim = {
                 <span class="panel-title">Drone fleet</span>
                 <span class="meta-text">${drones.length} / ${maxDrones}</span>
               </div>
-              <button type="button" class="btn btn-sm btn-primary" ${atCap ? "disabled" : ""} title="${atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
+              <button type="button" class="btn btn-sm btn-primary" ${atCap || locked ? "disabled" : ""} title="${locked ? "Unlock team submission before adding drones" : atCap ? `Fleet limit reached (${app.plural(maxDrones, "drone")})` : "Add a drone to your team fleet"}" onclick="App.addTeamDrone()">+ Add drone</button>
             </div>
             <p class="text-secondary text-sm">
               New drones inherit the active track starter script and a distinct canopy color
@@ -477,7 +521,7 @@ window.ViewsSim = {
                       </span>
                       <button type="button" class="btn btn-xs btn-outline" data-team-edit="${app.esc(d.drone_id)}">Builder</button>
                       <button type="button" class="btn btn-xs btn-outline" data-team-code="${app.esc(d.drone_id)}">Code</button>
-                      ${drones.length > 1 ? `<button type="button" class="fleet-card-remove" aria-label="Remove ${app.esc(d.config.name)}" title="Remove drone" data-team-delete="${app.esc(d.drone_id)}">&times;</button>` : ""}
+                      ${drones.length > 1 && !locked ? `<button type="button" class="fleet-card-remove" aria-label="Remove ${app.esc(d.config.name)}" title="Remove drone" data-team-delete="${app.esc(d.drone_id)}">&times;</button>` : ""}
                     </div>
                   </div>
                 `;

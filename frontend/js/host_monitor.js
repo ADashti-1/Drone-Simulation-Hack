@@ -314,8 +314,10 @@ window.HostMonitor = (function () {
       const s = ov.settings || {};
       const finalInfo = ov.final_arena;
 
-      // 1. Top KPI numbers
+      // 1. Top KPI numbers + global freeze controls
       const runningCount = rooms.filter((r) => r.sim_status === "running").length;
+      const readyCount = rooms.filter((r) => r.team && r.team.ready_for_final).length;
+      const frozen = Boolean(s.submissions_locked);
       const crashesCount = rooms.reduce((a, r) => a + (r.crashes || 0), 0);
       const errCount = rooms.reduce((a, r) => a + (r.active_errors || 0), 0);
       const setTxt = (id, val) => {
@@ -323,7 +325,7 @@ window.HostMonitor = (function () {
         if (el && el.textContent !== val) el.textContent = val;
       };
       setTxt("host-kpi-teams", String(ov.teams_count ?? rooms.length));
-      setTxt("host-kpi-users", this.app.plural(ov.users_count ?? 0, "user"));
+      setTxt("host-kpi-users", `${this.app.plural(ov.users_count ?? 0, "user")} · ${readyCount} ready`);
       setTxt("host-kpi-running", String(runningCount));
       setTxt("host-kpi-crashes", `Crashes ${crashesCount} · Errors ${errCount}`);
       setTxt("host-kpi-final", finalInfo ? this.app.formatStatus(finalInfo.status) : "Standby");
@@ -332,6 +334,17 @@ window.HostMonitor = (function () {
         finalInfo ? `${this.app.plural(finalInfo.participating_teams.length, "team")} loaded` : "Select teams below"
       );
       setTxt("host-rooms-count", this.app.plural(rooms.length, "room"));
+      setTxt("host-ready-summary", `${readyCount} / ${rooms.length} ready`);
+
+      const freezeInd = document.getElementById("host-freeze-indicator");
+      if (freezeInd) {
+        freezeInd.innerHTML = `<span class="status-dot ${frozen ? "dot-amber" : "dot-green"}"></span><span>${frozen ? "Submissions frozen" : "Submissions open"}</span>`;
+      }
+      const freezeBtn = document.getElementById("host-freeze-btn");
+      if (freezeBtn) {
+        freezeBtn.textContent = frozen ? "Unfreeze all" : "Freeze all";
+        freezeBtn.className = `btn btn-sm ${frozen ? "btn-danger" : "btn-outline"}`;
+      }
 
       // 2. Final Arena team picker checkboxes (only rebuild when team list changes so clicks aren't interrupted)
       this._patchFinalArenaPicker(rooms);
@@ -349,7 +362,9 @@ window.HostMonitor = (function () {
     _patchFinalArenaPicker(rooms) {
       const box = document.getElementById("host-final-team-list");
       if (!box) return;
-      const sig = rooms.map((r) => `${r.team.team_id}:${r.team.name}:${r.drone_count}`).join("|");
+      const sig = rooms
+        .map((r) => `${r.team.team_id}:${r.team.name}:${r.drone_count}:${r.team.ready_for_final ? 1 : 0}`)
+        .join("|");
       if (sig === this._lastFinalIds) return;
       this._lastFinalIds = sig;
       const esc = this.app.esc;
@@ -359,11 +374,13 @@ window.HostMonitor = (function () {
           rooms
             .map((r) => {
               const checked = selected.has(r.team.team_id);
+              const isReady = Boolean(r.team && r.team.ready_for_final);
               return `
                 <label class="wiring-node checkbox-label">
                   <input type="checkbox" class="final-team-cb" value="${esc(r.team.team_id)}" ${checked ? "checked" : ""}
                          onchange="App.toggleFinalArenaTeam(this.value, this.checked)" />
-                  ${esc(r.team.name)} (${r.drone_count})
+                  <span class="status-dot ${isReady ? "dot-green" : "dot-muted"}" title="${isReady ? "Ready for Final" : "Not submitted"}"></span>
+                  ${esc(r.team.name)} (${r.drone_count})${isReady ? " · Ready" : ""}
                 </label>
               `;
             })
@@ -378,6 +395,7 @@ window.HostMonitor = (function () {
 
       const filtered = rooms.filter((r) => {
         if (this.filterMode === "running") return r.sim_status === "running" || r.sim_status === "paused";
+        if (this.filterMode === "ready") return Boolean(r.team && r.team.ready_for_final);
         if (this.filterMode === "errors") return (r.active_errors || 0) > 0 || r.sim_status === "error" || (r.crashes || 0) > 0;
         return true;
       });
@@ -429,7 +447,10 @@ window.HostMonitor = (function () {
                 <div class="host-lab-meta">
                   <div class="row-between">
                     <div class="host-lab-ident">
-                      <span class="host-lab-name" data-hl-name>${esc(r.team.name)}</span>
+                      <div class="row-tight">
+                        <span class="host-lab-name" data-hl-name>${esc(r.team.name)}</span>
+                        <span class="status-indicator hidden" data-hl-sub></span>
+                      </div>
                       <span class="meta-text" data-hl-members></span>
                     </div>
                     <span class="mono text-sm text-green" data-hl-score>—</span>
@@ -500,6 +521,18 @@ window.HostMonitor = (function () {
         }
         const nameEl = card.querySelector("[data-hl-name]");
         if (nameEl) nameEl.textContent = r.team.name;
+        const subEl = card.querySelector("[data-hl-sub]");
+        if (subEl) {
+          if (r.team.ready_for_final) {
+            subEl.classList.remove("hidden");
+            subEl.innerHTML = `<span class="status-dot dot-green"></span><span>Ready</span>`;
+          } else if (r.team.submission_locked) {
+            subEl.classList.remove("hidden");
+            subEl.innerHTML = `<span class="status-dot dot-amber"></span><span>Locked</span>`;
+          } else {
+            subEl.classList.add("hidden");
+          }
+        }
         const memEl = card.querySelector("[data-hl-members]");
         if (memEl) {
           const names = (r.team.members || []).map((m) => m.username).join(", ");
@@ -547,6 +580,14 @@ window.HostMonitor = (function () {
         .map((r) => {
           const tid = r.team.team_id;
           const totalLines = (r.drones || []).reduce((a, d) => a + (d.code_lines || 0), 0);
+          const isReady = Boolean(r.team.ready_for_final);
+          const isLocked = Boolean(r.team.submission_locked);
+          const subDot = isReady ? "dot-green" : isLocked ? "dot-amber" : "dot-muted";
+          const subLabel = isReady ? (isLocked ? "Ready · Locked" : "Ready") : isLocked ? "Locked" : "Draft";
+          const subMeta = r.team.submitted_at ? formatTimestamp(r.team.submitted_at) : "";
+          const nextReady = isReady || isLocked ? "0" : "1";
+          const nextLock = isReady || isLocked ? "0" : "1";
+          const toggleLabel = isReady || isLocked ? "Unlock" : "Mark ready";
           return `
             <tr class="${tid === this.watchTeamId ? "row-selected" : ""}">
               <td>
@@ -556,6 +597,13 @@ window.HostMonitor = (function () {
               <td class="text-sm">${(r.team.members || []).map((m) => esc(m.username)).join(", ")}</td>
               <td class="mono num-col">${r.drone_count}</td>
               <td class="mono num-col text-secondary">${totalLines} lines</td>
+              <td>
+                <span class="status-indicator">
+                  <span class="status-dot ${subDot}"></span>
+                  <span>${esc(subLabel)}</span>
+                </span>
+                ${subMeta ? `<div class="meta-text">${esc(subMeta)}</div>` : ""}
+              </td>
               <td>
                 <span class="status-indicator">
                   <span class="status-dot ${statusDotClass(r.sim_status)}"></span>
@@ -570,6 +618,7 @@ window.HostMonitor = (function () {
                   <button type="button" class="btn btn-xs btn-secondary" title="Start simulation" aria-label="Start ${esc(r.team.name)}" data-host-ctrl="start" data-team-id="${esc(tid)}">Start</button>
                   <button type="button" class="btn btn-xs btn-outline" title="Pause simulation" aria-label="Pause ${esc(r.team.name)}" data-host-ctrl="pause" data-team-id="${esc(tid)}">Pause</button>
                   <button type="button" class="btn btn-xs btn-outline" title="Reset simulation" aria-label="Reset ${esc(r.team.name)}" data-host-ctrl="reset" data-team-id="${esc(tid)}">Reset</button>
+                  <button type="button" class="btn btn-xs btn-outline" data-host-sub-toggle="1" data-team-id="${esc(tid)}" data-next-ready="${nextReady}" data-next-lock="${nextLock}">${toggleLabel}</button>
                   <button type="button" class="btn btn-xs btn-outline" data-host-inspect="${esc(tid)}">Oversee</button>
                   <button type="button" class="btn btn-xs btn-ghost" data-host-watch="${esc(tid)}">Full lab</button>
                 </div>
@@ -615,6 +664,10 @@ window.HostMonitor = (function () {
         <div class="panel-header">
           <div class="row">
             <span class="panel-title">Live overseer &middot; <span id="host-ov-team-name">${esc(tname)}</span></span>
+            <span id="host-ov-sub-status" class="status-indicator">
+              <span class="status-dot dot-muted"></span>
+              <span>Draft</span>
+            </span>
             <span id="host-ov-status" class="status-indicator">
               <span class="status-dot dot-muted"></span>
               <span>Connecting</span>
@@ -623,6 +676,8 @@ window.HostMonitor = (function () {
             <span id="host-ov-score" class="meta-text text-green">Score 0.0</span>
           </div>
           <div class="row">
+            <button id="host-ov-sub-btn" type="button" class="btn btn-sm btn-outline" data-host-sub-toggle="1" data-team-id="${esc(tid)}" data-next-ready="1" data-next-lock="1">Mark ready</button>
+            <span class="toolbar-sep" aria-hidden="true"></span>
             <button type="button" class="btn btn-sm btn-secondary" data-host-ctrl="start" data-team-id="${esc(tid)}">Start</button>
             <button type="button" class="btn btn-sm btn-outline" data-host-ctrl="pause" data-team-id="${esc(tid)}">Pause</button>
             <button type="button" class="btn btn-sm btn-outline" data-host-ctrl="resume" data-team-id="${esc(tid)}">Resume</button>
@@ -770,6 +825,22 @@ window.HostMonitor = (function () {
 
       const nameEl = document.getElementById("host-ov-team-name");
       if (nameEl) nameEl.textContent = detail.team.name;
+      const ovSubEl = document.getElementById("host-ov-sub-status");
+      if (ovSubEl) {
+        const isReady = Boolean(detail.team.ready_for_final);
+        const isLocked = Boolean(detail.team.submission_locked);
+        const dot = isReady ? "dot-green" : isLocked ? "dot-amber" : "dot-muted";
+        const lbl = isReady ? (isLocked ? "Ready · Locked" : "Ready") : isLocked ? "Locked" : "Draft";
+        ovSubEl.innerHTML = `<span class="status-dot ${dot}"></span><span>${esc(lbl)}</span>`;
+      }
+      const ovSubBtn = document.getElementById("host-ov-sub-btn");
+      if (ovSubBtn) {
+        const lockedOrReady = Boolean(detail.team.ready_for_final || detail.team.submission_locked);
+        ovSubBtn.dataset.teamId = tid;
+        ovSubBtn.dataset.nextReady = lockedOrReady ? "0" : "1";
+        ovSubBtn.dataset.nextLock = lockedOrReady ? "0" : "1";
+        ovSubBtn.textContent = lockedOrReady ? "Unlock" : "Mark ready";
+      }
       const stEl = document.getElementById("host-ov-status");
       if (stEl) {
         const st = String(tel.status || "idle").toLowerCase();

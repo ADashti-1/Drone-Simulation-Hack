@@ -89,6 +89,22 @@
     </div>
   </div>
 
+  <!-- Confirmation Modal -->
+  <div id="confirm-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="confirm-modal-title" onclick="if (event.target === this) App.closeConfirmModal(false)">
+    <div class="auth-card panel">
+      <div class="panel-header">
+        <span id="confirm-modal-title" class="panel-title">Are you sure?</span>
+        <button type="button" class="btn btn-xs btn-ghost" aria-label="Close confirmation" onclick="App.closeConfirmModal(false)">Close</button>
+      </div>
+      <p id="confirm-modal-message" class="text-secondary text-sm"></p>
+      <div id="confirm-modal-detail" class="info-banner mt-3 hidden"></div>
+      <div class="modal-actions mt-4">
+        <button id="confirm-modal-cancel" type="button" class="btn btn-sm btn-outline" onclick="App.closeConfirmModal(false)">Cancel</button>
+        <button id="confirm-modal-ok" type="button" class="btn btn-sm btn-primary" onclick="App.closeConfirmModal(true)">Confirm</button>
+      </div>
+    </div>
+  </div>
+
   <!-- Mobile Sidebar Backdrop -->
   <div id="sidebar-backdrop" class="sidebar-backdrop" onclick="App.closeSidebar()"></div>
 

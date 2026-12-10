@@ -114,26 +114,72 @@ window.ViewsHost = {
     const s = ov.settings || {};
     const rooms = ov.rooms || [];
     const finalInfo = ov.final_arena;
-    const insp = app.hostInspection;
     const selectedFinal = app.uiState.finalArenaSelection || new Set();
-
-    const roomDot = (st) => {
-      const v = String(st || "inactive").toLowerCase();
-      if (v === "running") return "dot-green";
-      if (v === "paused") return "dot-amber";
-      if (v === "error" || v === "crashed") return "dot-red";
-      return "dot-muted";
-    };
+    const errTotal = rooms.reduce((a, r) => a + (r.active_errors || 0), 0);
 
     return `
       <div class="stack">
+        <!-- KPI Summary Strip (patched live by HostMonitor) -->
         <div class="grid-4">
-          <div class="kpi"><div class="kpi-label">Registered teams</div><div class="kpi-value">${ov.teams_count}</div><div class="kpi-sub">${app.plural(ov.users_count, "user")}</div></div>
-          <div class="kpi"><div class="kpi-label">Active track</div><div class="kpi-value kpi-md ${s.track === "track_b" ? "text-amber" : "text-cyan"}">${app.esc(app.formatTrack(s.track))}</div><div class="kpi-sub mono">${s.duration_s} s · Seed ${s.seed}</div></div>
-          <div class="kpi"><div class="kpi-label">Running rooms</div><div class="kpi-value text-green">${rooms.filter((r) => r.sim_status === "running").length}</div><div class="kpi-sub">Crashes ${rooms.reduce((a, r) => a + (r.crashes || 0), 0)}</div></div>
-          <div class="kpi"><div class="kpi-label">Final arena</div><div class="kpi-value kpi-md">${finalInfo ? app.esc(app.formatStatus(finalInfo.status)) : "Standby"}</div><div class="kpi-sub">${finalInfo ? `${app.plural(finalInfo.participating_teams.length, "team")} loaded` : "Select teams below"}</div></div>
+          <div class="kpi">
+            <div class="kpi-label">Registered teams</div>
+            <div id="host-kpi-teams" class="kpi-value">${ov.teams_count}</div>
+            <div id="host-kpi-users" class="kpi-sub">${app.plural(ov.users_count, "user")}</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Active track</div>
+            <div class="kpi-value kpi-md ${s.track === "track_b" ? "text-amber" : "text-cyan"}">${app.esc(app.formatTrack(s.track))}</div>
+            <div class="kpi-sub mono">${s.duration_s} s · Seed ${s.seed}</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Running rooms</div>
+            <div id="host-kpi-running" class="kpi-value text-green">${rooms.filter((r) => r.sim_status === "running").length}</div>
+            <div id="host-kpi-crashes" class="kpi-sub">Crashes ${rooms.reduce((a, r) => a + (r.crashes || 0), 0)} · Errors ${errTotal}</div>
+          </div>
+          <div class="kpi">
+            <div class="kpi-label">Final arena</div>
+            <div id="host-kpi-final" class="kpi-value kpi-md">${finalInfo ? app.esc(app.formatStatus(finalInfo.status)) : "Standby"}</div>
+            <div id="host-kpi-final-sub" class="kpi-sub">${finalInfo ? `${app.plural(finalInfo.participating_teams.length, "team")} loaded` : "Select teams below"}</div>
+          </div>
         </div>
 
+        <!-- Live Multi-Team Lab Wall -->
+        <div class="panel stack-sm">
+          <div class="panel-header">
+            <div class="row">
+              <span class="panel-title">Live team labs</span>
+              <span id="host-wall-count" class="meta-text">${app.plural(rooms.length, "team")}</span>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <span id="host-live-status" class="status-indicator">
+                <span class="status-dot dot-accent"></span>
+                <span class="mono">Connecting</span>
+              </span>
+            </div>
+            <div class="row">
+              <div class="row-tight">
+                <button type="button" class="btn btn-xs btn-active" data-host-filter="all" aria-pressed="true" onclick="HostMonitor.setFilter('all')">All</button>
+                <button type="button" class="btn btn-xs btn-outline" data-host-filter="running" aria-pressed="false" onclick="HostMonitor.setFilter('running')">Running</button>
+                <button type="button" class="btn btn-xs btn-outline" data-host-filter="errors" aria-pressed="false" onclick="HostMonitor.setFilter('errors')">Errors</button>
+              </div>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <div class="row-tight">
+                <button type="button" class="btn btn-xs btn-active" data-host-thumb-view="third_person" aria-pressed="true" onclick="HostMonitor.setThumbView('third_person')">3rd-person</button>
+                <button type="button" class="btn btn-xs btn-outline" data-host-thumb-view="top_down" aria-pressed="false" onclick="HostMonitor.setThumbView('top_down')">Top-down</button>
+              </div>
+              <span class="toolbar-sep" aria-hidden="true"></span>
+              <button id="host-pause-feed-btn" type="button" class="btn btn-xs btn-outline" onclick="HostMonitor.togglePause()">Pause feed</button>
+              <button type="button" class="btn btn-xs btn-outline" onclick="HostMonitor.refreshNow()">Refresh</button>
+            </div>
+          </div>
+          <div id="host-lab-wall" class="host-lab-wall">
+            <div class="text-muted-sm">Loading live team labs...</div>
+          </div>
+        </div>
+
+        <!-- Live Team Overseer Drawer (Live Lab Feed + Live CodeMirror 5 Python Code Viewer) -->
+        <div id="host-overseer-drawer" class="panel stack-sm hidden"></div>
+
+        <!-- Final Arena Control -->
         <div class="panel stack-sm">
           <div class="panel-header">
             <span class="panel-title">Final arena control</span>
@@ -145,7 +191,7 @@ window.ViewsHost = {
               <button type="button" class="btn btn-sm btn-outline" onclick="App.openFinalArenaSpectator()">Watch arena</button>
             </div>
           </div>
-          <div class="row">
+          <div id="host-final-team-list" class="row">
             <span class="text-secondary text-sm">Select 1 or more teams</span>
             ${rooms.map((r) => {
               const checked = selectedFinal.has(r.team.team_id);
@@ -160,81 +206,34 @@ window.ViewsHost = {
           </div>
         </div>
 
+        <!-- Team Rooms Summary Table (updated live in place) -->
         <div class="panel stack-sm">
           <div class="panel-header">
             <div class="row">
               <span class="panel-title">Team rooms</span>
-              <span class="meta-text">${app.plural(rooms.length, "room")}</span>
+              <span id="host-rooms-count" class="meta-text">${app.plural(rooms.length, "room")}</span>
             </div>
-            <button type="button" class="btn btn-sm btn-outline" onclick="App.refreshHostOverview()">Refresh all</button>
+            <button type="button" class="btn btn-sm btn-outline" onclick="HostMonitor.refreshNow()">Refresh all</button>
           </div>
-          ${rooms.length === 0 ? `<div class="text-muted-sm">No teams created yet</div>` : `
-            <div class="table-scroll">
-              <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Team</th>
-                    <th>Members</th>
-                    <th class="num-col">Drones</th>
-                    <th>Status</th>
-                    <th class="num-col">Time</th>
-                    <th class="num-col">Score</th>
-                    <th>Controls</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  ${rooms.map((r) => `
-                    <tr>
-                      <td>
-                        <strong>${app.esc(r.team.name)}</strong>
-                        <div class="meta-text">${app.esc(r.team.invite_code)}</div>
-                      </td>
-                      <td class="text-sm">${r.team.members.map((m) => app.esc(m.username)).join(", ")}</td>
-                      <td class="mono num-col">${r.drone_count}</td>
-                      <td>
-                        <span class="status-indicator">
-                          <span class="status-dot ${roomDot(r.sim_status)}"></span>
-                          <span>${app.esc(app.formatStatus(r.sim_status || "inactive"))}</span>
-                        </span>
-                      </td>
-                      <td class="mono num-col">${(r.sim_time || 0).toFixed(1)} s</td>
-                      <td class="mono num-col text-green">${r.score ? Number(r.score.total_score).toFixed(1) : "—"}</td>
-                      <td>
-                        <div class="row-tight">
-                          <button type="button" class="btn btn-xs btn-secondary" title="Start simulation" aria-label="Start ${app.esc(r.team.name)}" data-host-ctrl="start" data-team-id="${app.esc(r.team.team_id)}">Start</button>
-                          <button type="button" class="btn btn-xs btn-outline" title="Pause simulation" aria-label="Pause ${app.esc(r.team.name)}" data-host-ctrl="pause" data-team-id="${app.esc(r.team.team_id)}">Pause</button>
-                          <button type="button" class="btn btn-xs btn-outline" title="Reset simulation" aria-label="Reset ${app.esc(r.team.name)}" data-host-ctrl="reset" data-team-id="${app.esc(r.team.team_id)}">Reset</button>
-                          <button type="button" class="btn btn-xs btn-outline" data-host-inspect="${app.esc(r.team.team_id)}">Inspect</button>
-                          <button type="button" class="btn btn-xs btn-outline" data-host-watch="${app.esc(r.team.team_id)}">Watch</button>
-                        </div>
-                      </td>
-                    </tr>
-                  `).join("")}
-                </tbody>
-              </table>
-            </div>
-          `}
+          <div id="host-rooms-empty" class="text-muted-sm ${rooms.length ? "hidden" : ""}">No teams created yet</div>
+          <div id="host-rooms-table-wrap" class="table-scroll ${rooms.length ? "" : "hidden"}">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Team</th>
+                  <th>Members</th>
+                  <th class="num-col">Drones</th>
+                  <th class="num-col">Code</th>
+                  <th>Status</th>
+                  <th class="num-col">Time</th>
+                  <th class="num-col">Score</th>
+                  <th>Controls</th>
+                </tr>
+              </thead>
+              <tbody id="host-rooms-tbody"></tbody>
+            </table>
+          </div>
         </div>
-
-        ${insp ? `
-          <div class="panel stack-sm">
-            <div class="panel-header">
-              <span class="panel-title">Host inspection · ${app.esc(insp.team.name)}</span>
-              <button type="button" class="btn btn-sm btn-ghost" onclick="App.hostInspection=null; App.render()">Close</button>
-            </div>
-            <div class="grid-2">
-              <div>
-                ${insp.preview_b64 ? `<img src="data:image/jpeg;base64,${insp.preview_b64}" alt="Team preview" class="inspect-img" />` : ""}
-                <div class="kpi-label mt-2 mb-1">Ground truth targets (host only)</div>
-                <pre class="log-console log-console-md">${app.esc(JSON.stringify(insp.telemetry.host_ground_truth || {}, null, 2))}</pre>
-              </div>
-              <div>
-                <div class="kpi-label mb-1">Configured drones</div>
-                <pre class="log-console log-console-lg">${app.esc(JSON.stringify(insp.drones.map((d) => ({ id: d.drone_id, frame: d.config.frame_id, motor: d.config.motor_id, bat: d.config.battery_id, gripper: d.config.gripper_id, sensors: d.config.sensors.map((x) => x.sensor_id) })), null, 2))}</pre>
-              </div>
-            </div>
-          </div>
-        ` : ""}
 
         <div class="grid-2">
           <div class="panel stack-sm">
@@ -281,9 +280,9 @@ window.ViewsHost = {
           <div class="panel stack-sm">
             <div class="panel-header">
               <span class="panel-title">Audit log</span>
-              <span class="meta-text">${app.plural((ov.audit_logs || []).length, "event")}</span>
+              <span id="host-audit-count" class="meta-text">${app.plural((ov.audit_logs || []).length, "event")}</span>
             </div>
-            <div class="log-console log-console-xl">
+            <div id="host-audit-log" class="log-console log-console-xl">
               ${(ov.audit_logs || []).map((l) => `
                 <div><span class="text-muted-xs">${new Date(l.timestamp * 1000).toLocaleTimeString()}</span> <strong class="text-cyan">${app.esc(l.actor)}</strong> [${app.esc(l.action)}] ${app.esc(l.detail)}</div>
               `).join("")}

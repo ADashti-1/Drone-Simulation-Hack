@@ -85,6 +85,23 @@ window.ApiClient = (function () {
         onRoomEvent: null,
         onError: null,
       };
+
+      // Active host live monitor WebSocket state
+      this.hostWs = null;
+      this.hostWsState = "disconnected";
+      this.hostWsError = null;
+      this.hostWsLatencyMs = null;
+      this._hostWsIntentionalClose = false;
+      this._hostWsReconnectAttempt = 0;
+      this._hostWsReconnectTimer = null;
+      this._hostWsPingTimer = null;
+      this._hostWsOptions = {};
+      this._hostWsListeners = {
+        onStatus: null,
+        onSnapshot: null,
+        onTeamDetail: null,
+        onError: null,
+      };
     }
 
     async loadAppConfig() {
@@ -296,6 +313,7 @@ window.ApiClient = (function () {
         }
       }
       this.disconnectRoom();
+      this.disconnectHostMonitor();
       this.setToken("");
     }
 
@@ -553,6 +571,198 @@ window.ApiClient = (function () {
         distance: orbitState.distance,
         focus_drone_id: this.wsFocusDroneId || undefined,
       });
+    }
+
+    // --- Reconnecting Host Live Overseer WebSocket (/ws/host/monitor) ---
+    buildHostMonitorWsUrl(includeLegacyToken = false) {
+      const query = new URLSearchParams({
+        include_thumbs: this._hostWsOptions.include_thumbs === false ? "0" : "1",
+        thumb_view: this._hostWsOptions.thumb_view || "third_person",
+      });
+      if (includeLegacyToken && this.token) {
+        query.set("token", this.token);
+      }
+      const rel = `ws/host/monitor?${query.toString()}`;
+      if (this.serverUrl) {
+        const parsed = new URL(this.serverUrl + "/");
+        const wsProto = parsed.protocol === "https:" ? "wss:" : "ws:";
+        const basePath = parsed.pathname.replace(/\/+$/, "");
+        return `${wsProto}//${parsed.host}${basePath}/${rel}`;
+      }
+      const resolved = new URL(rel, window.location.href);
+      resolved.protocol = resolved.protocol === "https:" ? "wss:" : "ws:";
+      return resolved.toString();
+    }
+
+    _setHostWsState(state, error = null) {
+      this.hostWsState = state;
+      this.hostWsError = error;
+      if (typeof this._hostWsListeners.onStatus === "function") {
+        this._hostWsListeners.onStatus({
+          state: this.hostWsState,
+          error: this.hostWsError,
+          latencyMs: this.hostWsLatencyMs,
+          attempt: this._hostWsReconnectAttempt,
+        });
+      }
+    }
+
+    connectHostMonitor(listeners, initialOptions = {}) {
+      this.disconnectHostMonitor();
+      this._hostWsListeners = Object.assign(
+        { onStatus: null, onSnapshot: null, onTeamDetail: null, onError: null },
+        listeners || {}
+      );
+      this._hostWsOptions = Object.assign({}, initialOptions || {});
+      this._hostWsIntentionalClose = false;
+      this._hostWsReconnectAttempt = 0;
+      this._openHostWs();
+    }
+
+    _openHostWs() {
+      this._clearHostWsTimers();
+      if (this._hostWsIntentionalClose || !this.token) return;
+      const url = this.buildHostMonitorWsUrl(false);
+      this._setHostWsState(this._hostWsReconnectAttempt > 0 ? "reconnecting" : "connecting", null);
+
+      let ws;
+      try {
+        ws = new WebSocket(url);
+      } catch (err) {
+        this._setHostWsState("error", err.message);
+        this._scheduleHostWsReconnect();
+        return;
+      }
+      this.hostWs = ws;
+
+      ws.onopen = () => {
+        if (this.hostWs !== ws) return;
+        this._hostWsReconnectAttempt = 0;
+        this._setHostWsState("authenticating", null);
+        this.sendHostMonitor({ type: "auth", token: this.token });
+        if (this._hostWsOptions && Object.keys(this._hostWsOptions).length > 0) {
+          this.sendHostMonitor(Object.assign({ type: "set_options" }, this._hostWsOptions));
+        }
+        if (this._hostWsPingTimer) clearInterval(this._hostWsPingTimer);
+        this._hostWsPingTimer = setInterval(() => {
+          if (this.hostWs && this.hostWs.readyState === WebSocket.OPEN) {
+            this.sendHostMonitor({ type: "ping", ts: Date.now() });
+          }
+        }, 5000);
+      };
+
+      ws.onmessage = (ev) => {
+        if (this.hostWs !== ws) return;
+        let msg;
+        try {
+          msg = JSON.parse(ev.data);
+        } catch {
+          return;
+        }
+        if (!msg || typeof msg !== "object") return;
+        if (msg.type === "auth_ok") {
+          this._setHostWsState("connected", null);
+          return;
+        }
+        if (msg.type === "pong") {
+          if (typeof msg.ts === "number") {
+            this.hostWsLatencyMs = Math.max(0, Math.round(Date.now() - msg.ts));
+            this._setHostWsState("connected", null);
+          }
+          return;
+        }
+        if (msg.type === "host_snapshot") {
+          if (this.hostWsState !== "connected") this._setHostWsState("connected", null);
+          if (typeof this._hostWsListeners.onSnapshot === "function") {
+            this._hostWsListeners.onSnapshot(msg.data);
+          }
+          return;
+        }
+        if (msg.type === "host_team_detail") {
+          if (this.hostWsState !== "connected") this._setHostWsState("connected", null);
+          if (typeof this._hostWsListeners.onTeamDetail === "function") {
+            this._hostWsListeners.onTeamDetail(msg.data);
+          }
+          return;
+        }
+        if (msg.type === "error") {
+          const errMsg = msg.message || msg.error || "Host monitor error";
+          if (typeof this._hostWsListeners.onError === "function") {
+            this._hostWsListeners.onError(errMsg, msg);
+          }
+        }
+      };
+
+      ws.onerror = () => {};
+
+      ws.onclose = (ev) => {
+        if (this.hostWs !== ws) return;
+        this.hostWs = null;
+        this._clearHostWsTimers();
+        if (this._hostWsIntentionalClose) {
+          this._setHostWsState("disconnected", null);
+          return;
+        }
+        if (ev.code === 4401 || ev.code === 4001 || ev.code === 4403 || ev.code === 4003) {
+          const reason = ev.reason || "Host monitor access denied";
+          this._setHostWsState("error", reason);
+          if ((ev.code === 4401 || ev.code === 4001) && typeof this.onUnauthorized === "function") {
+            this.onUnauthorized(new Error(reason));
+          }
+          return;
+        }
+        this._scheduleHostWsReconnect();
+      };
+    }
+
+    _scheduleHostWsReconnect() {
+      this._hostWsReconnectAttempt += 1;
+      const delay = Math.min(12000, Math.round(1000 * Math.pow(1.7, this._hostWsReconnectAttempt - 1)));
+      this._setHostWsState("reconnecting", `Reconnecting in ${(delay / 1000).toFixed(1)} s`);
+      this._hostWsReconnectTimer = setTimeout(() => {
+        if (!this._hostWsIntentionalClose) this._openHostWs();
+      }, delay);
+    }
+
+    _clearHostWsTimers() {
+      if (this._hostWsReconnectTimer) {
+        clearTimeout(this._hostWsReconnectTimer);
+        this._hostWsReconnectTimer = null;
+      }
+      if (this._hostWsPingTimer) {
+        clearInterval(this._hostWsPingTimer);
+        this._hostWsPingTimer = null;
+      }
+    }
+
+    disconnectHostMonitor() {
+      this._hostWsIntentionalClose = true;
+      this._clearHostWsTimers();
+      this.hostWsLatencyMs = null;
+      if (this.hostWs) {
+        const old = this.hostWs;
+        this.hostWs = null;
+        try {
+          old.close(1000, "host_monitor_disconnect");
+        } catch {}
+      }
+      this._setHostWsState("disconnected", null);
+    }
+
+    sendHostMonitor(payload) {
+      if (payload && payload.type === "set_options") {
+        this._hostWsOptions = Object.assign({}, this._hostWsOptions, payload);
+        delete this._hostWsOptions.type;
+      }
+      if (this.hostWs && this.hostWs.readyState === WebSocket.OPEN) {
+        try {
+          this.hostWs.send(JSON.stringify(payload));
+          return true;
+        } catch {
+          return false;
+        }
+      }
+      return false;
     }
   }
 

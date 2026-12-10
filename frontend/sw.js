@@ -1,5 +1,5 @@
 /* DroneSim PWA Service Worker — Network-First Shell Cache (Never Caches Live API/WS/Config) */
-const CACHE_NAME = "dronesim-shell-v6";
+const CACHE_NAME = "dronesim-shell-v7";
 const APP_SHELL = [
   "/",
   "/index.html",

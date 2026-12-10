@@ -333,7 +333,7 @@ window.App = {
     const vc = document.getElementById("view-container");
     if (vc) {
       vc.addEventListener("click", (e) => {
-        const btn = e.target.closest("button");
+        const btn = e.target.closest("button, [data-host-inspect]");
         if (!btn) return;
 
         if (btn.dataset.dashBuild) {
@@ -366,6 +366,15 @@ window.App = {
           this.hostInspectTeam(btn.dataset.hostInspect);
         } else if (btn.dataset.hostWatch) {
           this.hostWatchRoom(btn.dataset.hostWatch);
+        }
+      });
+
+      vc.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        const cardThumb = e.target.closest("[data-host-inspect]");
+        if (cardThumb && cardThumb.tagName !== "BUTTON") {
+          e.preventDefault();
+          this.hostInspectTeam(cardThumb.dataset.hostInspect);
         }
       });
     }
@@ -533,6 +542,7 @@ window.App = {
   },
 
   async logout() {
+    if (window.HostMonitor) window.HostMonitor.destroy();
     await window.ApiClient.logout();
     this.user = null;
     this.team = null;
@@ -636,9 +646,15 @@ window.App = {
   async refreshHostOverview(shouldRender = true) {
     if (!this.user || this.user.role !== "host") return;
     try {
-      this.hostOverview = await this.api("api/host/overview");
+      this.hostOverview = await this.api("api/host/overview?include_thumbs=1");
       if (this.hostOverview.settings) this.competition = this.hostOverview.settings;
-      if (shouldRender && this.currentView === "host") this.render();
+      if (shouldRender && this.currentView === "host") {
+        if (window.HostMonitor && window.HostMonitor.mounted) {
+          window.HostMonitor.patchOverview(this.hostOverview);
+        } else {
+          this.render();
+        }
+      }
     } catch {}
   },
 
@@ -737,7 +753,9 @@ window.App = {
     }
     if (view === "host") {
       this.render();
-      this.refreshHostOverview(true);
+      if (!this.hostOverview) {
+        this.refreshHostOverview(true);
+      }
       return;
     }
     if (view === "sim") {
@@ -768,6 +786,9 @@ window.App = {
     }
     if (window.SimController && this.currentView !== "sim") {
       window.SimController.destroy();
+    }
+    if (window.HostMonitor && this.currentView !== "host") {
+      window.HostMonitor.destroy();
     }
 
     this.updateTopbar();
@@ -802,6 +823,8 @@ window.App = {
       window.IdeWorkspace.mount(this);
     } else if (this.currentView === "sim" && window.SimController) {
       window.SimController.mount(this);
+    } else if (this.currentView === "host" && window.HostMonitor && this.hostOverview) {
+      window.HostMonitor.mount(this);
     } else if (this.currentView === "team" && this.pendingJoinCode && !this.team) {
       const joinInp = document.getElementById("join-team-code");
       if (joinInp && !joinInp.value) {
@@ -1295,13 +1318,21 @@ window.App = {
         body: JSON.stringify({ action }),
       });
       this.toast(`Team room: ${action}`, "success");
-      await this.refreshHostOverview(true);
+      if (window.HostMonitor && window.HostMonitor.mounted) {
+        window.HostMonitor.refreshNow();
+      } else {
+        await this.refreshHostOverview(true);
+      }
     } catch (e) {
       this.toast(e.message, "error");
     }
   },
 
   async hostInspectTeam(teamId) {
+    if (window.HostMonitor && window.HostMonitor.mounted) {
+      window.HostMonitor.selectTeam(teamId);
+      return;
+    }
     try {
       this.hostInspection = await this.api(`api/host/room/${encodeURIComponent(teamId)}/inspect`);
       this.render();

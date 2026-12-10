@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -13,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from aiohttp import web
 
+from ..autonomy.runner import validate_participant_code_detailed
 from ..competition.database import HackathonDatabase
 from ..competition.settings import CompetitionSettings
 from ..engine.session import SimulationSession, encode_rgb_jpeg_b64
@@ -147,6 +149,51 @@ class ConnectedClient:
                 pass
 
 
+class HostMonitorClient:
+    """Per-WebSocket state for a host overseer connected to /ws/host/monitor."""
+
+    def __init__(
+        self,
+        ws: web.WebSocketResponse,
+        token: str,
+        user_id: str,
+        username: str,
+        include_thumbs: bool = True,
+        thumb_view: str = "third_person",
+    ) -> None:
+        self.ws = ws
+        self.token = token
+        self.user_id = user_id
+        self.username = username
+        self.include_thumbs: bool = bool(include_thumbs)
+        self.thumb_view: str = thumb_view if thumb_view in ("third_person", "top_down") else "third_person"
+        self.watch_team_id: Optional[str] = None
+        self.watch_view: str = "third_person"
+        self.watch_drone_id: Optional[str] = None
+        self.paused: bool = False
+        self.last_code_hashes: Dict[str, str] = {}
+        self.dirty_overview: bool = True
+        self.dirty_detail: bool = False
+        self.wakeup = asyncio.Event()
+        self.closed: bool = False
+
+    def trigger(self, overview: bool = True, detail: bool = False) -> None:
+        if overview:
+            self.dirty_overview = True
+        if detail:
+            self.dirty_detail = True
+        self.wakeup.set()
+
+    async def close(self, code: int = 1000, message: bytes = b"") -> None:
+        self.closed = True
+        self.wakeup.set()
+        if not self.ws.closed:
+            try:
+                await self.ws.close(code=code, message=message)
+            except Exception:
+                pass
+
+
 class ManagedRoom:
     """Wraps one authoritative SimulationSession and all subscribed WebSocket clients."""
 
@@ -212,6 +259,8 @@ class RoomManager:
 
         self.rooms: Dict[str, ManagedRoom] = {}  # team_id -> ManagedRoom
         self.final_arena: Optional[ManagedRoom] = None
+        self.host_monitors: Set[HostMonitorClient] = set()
+        self._thumb_cache: Dict[Tuple[str, str], Tuple[int, float, Optional[str]]] = {}
         self.examples = load_example_scripts()
         self._bg_task: Optional[asyncio.Task] = None
         self._running = False
@@ -264,6 +313,11 @@ class RoomManager:
             for client in list(room.clients):
                 await client.close(code=1001, message=b"Server shutting down")
             room.clients.clear()
+
+        for monitor in list(self.host_monitors):
+            await monitor.close(code=1001, message=b"Server shutting down")
+        self.host_monitors.clear()
+        self._thumb_cache.clear()
 
         for room in list(self.rooms.values()):
             await self.run_in_gl(room.session.close)
@@ -427,6 +481,7 @@ class RoomManager:
             "update_settings",
             f"Track={self.settings.track}, duration={self.settings.duration_s}s, seed={self.settings.seed}",
         )
+        self._thumb_cache.clear()
         for room in list(self.rooms.values()):
             if room.session.status in ("idle", "completed", "stopped", "error"):
                 room.session.reset(self.settings)
@@ -464,9 +519,220 @@ class RoomManager:
         if removed:
             room.broadcast_event("viewers_changed", {"viewers": room.viewer_names()})
 
+    def notify_host_monitors(self, team_id: Optional[str] = None) -> None:
+        """Wake connected host overseers immediately when any team's status, fleet, or code changes."""
+        for mon in list(self.host_monitors):
+            if mon.closed or mon.ws.closed:
+                self.host_monitors.discard(mon)
+                continue
+            detail_hit = team_id is None or mon.watch_team_id == team_id
+            mon.trigger(overview=True, detail=detail_hit)
+
+    async def render_room_thumb_b64(
+        self,
+        team_id: str,
+        view_mode: str = "third_person",
+        width: int = 480,
+        height: int = 270,
+        quality: int = 72,
+    ) -> Optional[str]:
+        """Return a cached low-overhead JPEG thumbnail for an active team room."""
+        if not self.enable_camera_render:
+            return None
+        room = self.rooms.get(team_id)
+        if room is None or getattr(room.session, "_closed", False):
+            return None
+        vm = view_mode if view_mode in ("third_person", "top_down") else "third_person"
+        cache_key = (team_id, vm)
+        sim_t = round(room.session.sim_time, 2)
+        cached = self._thumb_cache.get(cache_key)
+        if cached is not None and cached[0] == room.seq and cached[1] == sim_t:
+            return cached[2]
+        rgb = await self.run_in_gl(
+            self.render_rgb_for_client_sync,
+            room.session,
+            vm,
+            room.session.focus_drone_id,
+            135.0,
+            -24.0,
+            4.8,
+            width,
+            height,
+        )
+        b64 = await self.run_in_encoder(encode_rgb_jpeg_b64, rgb, quality)
+        self._thumb_cache[cache_key] = (room.seq, sim_t, b64)
+        return b64
+
+    async def build_host_overview_payload(
+        self,
+        include_thumbs: bool = False,
+        thumb_view: str = "third_person",
+    ) -> Dict[str, Any]:
+        """Build complete host overview payload (compatible with GET /api/host/overview and /ws/host/monitor)."""
+        teams = self.db.list_teams()
+        users = self.db.list_users()
+        rooms_summary: List[Dict[str, Any]] = []
+
+        for t in teams:
+            tid = t["team_id"]
+            drones = self.db.get_team_drones(tid)
+            room = self.rooms.get(tid)
+            tel = await self.run_in_gl(room.session.get_telemetry, True) if room else None
+            tel_drones = (tel.get("drones") or {}) if tel else {}
+            thumb_b64 = (
+                await self.render_room_thumb_b64(tid, view_mode=thumb_view)
+                if (include_thumbs and room is not None)
+                else None
+            )
+
+            drone_summaries: List[Dict[str, Any]] = []
+            active_errors = 0
+            for d in drones:
+                did = d["drone_id"]
+                cfg = d.get("config") or {}
+                code_str = d.get("code") or ""
+                dtel = tel_drones.get(did) or {}
+                d_err = dtel.get("last_error")
+                if d_err:
+                    active_errors += 1
+                drone_summaries.append({
+                    "drone_id": did,
+                    "name": cfg.get("name"),
+                    "color_hex": cfg.get("color_hex"),
+                    "frame_id": cfg.get("frame_id"),
+                    "gripper_id": cfg.get("gripper_id"),
+                    "status": dtel.get("status", room.session.status if room else "inactive"),
+                    "battery_pct": dtel.get("battery_pct"),
+                    "last_error": d_err,
+                    "error_line": dtel.get("error_line"),
+                    "code_lines": len(code_str.splitlines()) if code_str else 0,
+                    "code_updated_at": d.get("updated_at"),
+                    "code_hash": hashlib.sha1(code_str.encode("utf-8")).hexdigest()[:12],
+                })
+
+            rooms_summary.append({
+                "team": t,
+                "drone_count": len(drones),
+                "drones": drone_summaries,
+                "sim_status": room.session.status if room else "inactive",
+                "sim_time": tel["sim_time"] if tel else 0.0,
+                "duration_s": tel["duration_s"] if tel else self.settings.duration_s,
+                "error_message": tel.get("error_message") if tel else None,
+                "active_errors": active_errors,
+                "score": tel["score"] if tel else None,
+                "viewers": room.viewer_names() if room else [],
+                "crashes": tel["score"].get("crashes", 0) if tel and tel.get("score") else 0,
+                "thumb_b64": thumb_b64,
+            })
+
+        final_info = None
+        if self.final_arena is not None:
+            ftel = await self.run_in_gl(self.final_arena.session.get_telemetry, True)
+            final_info = {
+                "status": self.final_arena.session.status,
+                "participating_teams": self.final_arena.participating_teams,
+                "sim_time": ftel["sim_time"],
+                "score": ftel["score"],
+                "drones": list(ftel["drones"].keys()),
+            }
+
+        return {
+            "settings": self.settings.to_dict(),
+            "teams_count": len(teams),
+            "users_count": len(users),
+            "users": users,
+            "rooms": rooms_summary,
+            "final_arena": final_info,
+            "audit_logs": self.db.get_audit_logs(50),
+            "server_time": round(time.time(), 2),
+        }
+
+    async def build_host_team_detail_payload(
+        self,
+        team_id: str,
+        view_mode: str = "third_person",
+        focus_drone_id: Optional[str] = None,
+        last_code_hashes: Optional[Dict[str, str]] = None,
+        width: int = 960,
+        height: int = 540,
+        quality: int = 82,
+    ) -> Optional[Dict[str, Any]]:
+        """Build live focused team detail (live lab frame + telemetry + live Python code & diagnostics)."""
+        team = self.db.get_team(team_id)
+        if not team:
+            return None
+        drones = self.db.get_team_drones(team_id)
+        room = await self.run_in_gl(self.get_or_create_team_room, team_id, False)
+        vm = view_mode if view_mode in VALID_VIEW_MODES and view_mode != "lidar" else "third_person"
+        focus = (
+            focus_drone_id
+            if (focus_drone_id and room.session.world and focus_drone_id in room.session.world.drones)
+            else room.session.focus_drone_id
+        )
+
+        rgb = await self.run_in_gl(
+            self.render_rgb_for_client_sync,
+            room.session,
+            vm,
+            focus,
+            135.0,
+            -24.0,
+            4.4,
+            width,
+            height,
+        )
+        frame_b64, tel = await asyncio.gather(
+            self.run_in_encoder(encode_rgb_jpeg_b64, rgb, quality),
+            self.run_in_gl(room.session.get_telemetry, True),
+        )
+
+        enriched_drones: List[Dict[str, Any]] = []
+        current_ids: Set[str] = set()
+        for d in drones:
+            did = d["drone_id"]
+            current_ids.add(did)
+            code_str = d.get("code") or ""
+            chash = hashlib.sha1(code_str.encode("utf-8")).hexdigest()[:12]
+            unchanged = last_code_hashes is not None and last_code_hashes.get(did) == chash
+            entry: Dict[str, Any] = {
+                "drone_id": did,
+                "config": d["config"],
+                "updated_at": d.get("updated_at"),
+                "code_lines": len(code_str.splitlines()) if code_str else 0,
+                "code_hash": chash,
+                "code_unchanged": unchanged,
+            }
+            if not unchanged:
+                entry["code"] = code_str
+                entry["code_diagnostics"] = validate_participant_code_detailed(
+                    code_str, self.settings.permitted_libraries
+                )
+                if last_code_hashes is not None:
+                    last_code_hashes[did] = chash
+            enriched_drones.append(entry)
+
+        if last_code_hashes is not None:
+            for stale in [k for k in list(last_code_hashes.keys()) if k not in current_ids]:
+                last_code_hashes.pop(stale, None)
+
+        return {
+            "team": team,
+            "drones": enriched_drones,
+            "telemetry": tel,
+            "view_mode": vm,
+            "focus_drone_id": focus,
+            "viewers": room.viewer_names(),
+            "preview_b64": frame_b64,
+            "server_time": round(time.time(), 2),
+        }
+
     async def disconnect_token(self, token: str, reason: str = "Signed out") -> None:
         if not token:
             return
+        for mon in list(self.host_monitors):
+            if mon.token == token:
+                self.host_monitors.discard(mon)
+                await mon.close(code=4401, message=reason.encode("utf-8"))
         all_rooms: List[ManagedRoom] = list(self.rooms.values())
         if self.final_arena is not None:
             all_rooms.append(self.final_arena)
@@ -755,6 +1021,7 @@ class RoomManager:
                                 "status_changed",
                                 {"status": "completed", "sim_time": round(room.session.sim_time, 2)},
                             )
+                            self.notify_host_monitors(room.team_id or None)
                         is_running = room.session.status == "running"
                     else:
                         room._last_step_mono = None

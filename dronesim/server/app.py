@@ -25,7 +25,7 @@ from .middleware import (
     make_rate_limit_middleware,
     make_security_cache_middleware,
 )
-from .room_manager import VALID_VIEW_MODES, ConnectedClient, ManagedRoom, RoomManager
+from .room_manager import VALID_VIEW_MODES, ConnectedClient, HostMonitorClient, ManagedRoom, RoomManager
 
 logger = logging.getLogger("dronesim.server")
 
@@ -307,6 +307,7 @@ def create_app(
             room.mark_dirty()
             room.broadcast_event("status_changed", {"status": room.session.status, "message": msg})
             db.add_audit_log(actor_user["username"], f"{audit_prefix}_start", msg, tid_for_log)
+            rm.notify_host_monitors(tid_for_log)
             return (200 if ok else 400), {"ok": ok, "message": msg, "status": room.session.status}
 
         if action == "pause":
@@ -327,6 +328,7 @@ def create_app(
         if action == "reset":
             await rm.broadcast_room_now(room.room_id)
         db.add_audit_log(actor_user["username"], f"{audit_prefix}_{action}", f"Action={action}", tid_for_log)
+        rm.notify_host_monitors(tid_for_log)
         return 200, {"ok": True, "status": room.session.status}
 
     # ------------------------------------------------------------------
@@ -410,6 +412,7 @@ def create_app(
             team = db.create_team(str(body.get("name", "")), user["user_id"], max_teams=rm.settings.max_teams)
             rm.ensure_team_has_default_drone(team["team_id"])
             db.add_audit_log(user["username"], "team_create", f"Created team {team['name']}", team["team_id"])
+            rm.notify_host_monitors(team["team_id"])
             return web.json_response({"team": team})
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -421,6 +424,7 @@ def create_app(
             team = db.join_team(user["user_id"], str(body.get("invite_code", "")), rm.settings.max_team_size)
             db.add_audit_log(user["username"], "team_join", f"Joined team {team['name']}", team["team_id"])
             rm.broadcast_room_event(team["team_id"], "team_updated", {"team_id": team["team_id"]})
+            rm.notify_host_monitors(team["team_id"])
             return web.json_response({"team": team})
         except ValueError as exc:
             return web.json_response({"error": str(exc)}, status=400)
@@ -565,6 +569,7 @@ def create_app(
             f"Saved drone {dcfg.drone_id} (valid={rep.valid}, apply_to_all={apply_to_all})",
             tid,
         )
+        rm.notify_host_monitors(tid)
         return web.json_response({
             "ok": True,
             "drone_id": dcfg.drone_id,
@@ -612,6 +617,7 @@ def create_app(
                 },
             )
         db.add_audit_log(user["username"], "delete_drone", f"Deleted drone {did}", tid)
+        rm.notify_host_monitors(tid)
         return web.json_response({
             "ok": True,
             "deleted_drone_id": did,
@@ -972,51 +978,13 @@ def create_app(
     # ------------------------------------------------------------------
     async def host_overview(req: web.Request) -> web.Response:
         _require_host(req)
-        teams = db.list_teams()
-        users = db.list_users()
-        rooms_summary = []
-        for t in teams:
-            tid = t["team_id"]
-            drones = db.get_team_drones(tid)
-            room = rm.rooms.get(tid)
-            tel = await rm.run_in_gl(room.session.get_telemetry, True) if room else None
-            rooms_summary.append({
-                "team": t,
-                "drone_count": len(drones),
-                "drones": [
-                    {
-                        "drone_id": d["drone_id"],
-                        "name": d["config"].get("name"),
-                        "frame_id": d["config"].get("frame_id"),
-                        "gripper_id": d["config"].get("gripper_id"),
-                    }
-                    for d in drones
-                ],
-                "sim_status": room.session.status if room else "inactive",
-                "sim_time": tel["sim_time"] if tel else 0.0,
-                "score": tel["score"] if tel else None,
-                "viewers": room.viewer_names() if room else [],
-                "crashes": tel["score"].get("crashes", 0) if tel and tel.get("score") else 0,
-            })
-        final_info = None
-        if rm.final_arena is not None:
-            ftel = await rm.run_in_gl(rm.final_arena.session.get_telemetry, True)
-            final_info = {
-                "status": rm.final_arena.session.status,
-                "participating_teams": rm.final_arena.participating_teams,
-                "sim_time": ftel["sim_time"],
-                "score": ftel["score"],
-                "drones": list(ftel["drones"].keys()),
-            }
-        return web.json_response({
-            "settings": rm.settings.to_dict(),
-            "teams_count": len(teams),
-            "users_count": len(users),
-            "users": users,
-            "rooms": rooms_summary,
-            "final_arena": final_info,
-            "audit_logs": db.get_audit_logs(50),
-        })
+        include_thumbs = req.query.get("include_thumbs", "0").lower() in ("1", "true", "yes")
+        thumb_view = req.query.get("thumb_view", "third_person")
+        payload = await rm.build_host_overview_payload(
+            include_thumbs=include_thumbs,
+            thumb_view=thumb_view,
+        )
+        return web.json_response(payload)
 
     async def host_settings_get(req: web.Request) -> web.Response:
         _require_host(req)
@@ -1032,6 +1000,7 @@ def create_app(
         updated = await rm.run_in_gl(rm.update_settings, clean_patch, host["username"])
         updated_dict = updated.to_dict()
         rm.broadcast_all_event("settings_updated", {"settings": updated_dict})
+        rm.notify_host_monitors()
         return web.json_response({"ok": True, "settings": updated_dict})
 
     async def host_room_control(req: web.Request) -> web.Response:
@@ -1045,26 +1014,209 @@ def create_app(
     async def host_room_inspect(req: web.Request) -> web.Response:
         _require_host(req)
         tid = req.match_info["team_id"]
-        team = db.get_team(tid)
-        if not team:
-            return web.json_response({"error": "Team not found"}, status=404)
-        drones = db.get_team_drones(tid)
+        view_mode = req.query.get("view", "third_person")
+        focus_did = req.query.get("drone_id") or None
         try:
-            room = await rm.run_in_gl(rm.get_or_create_team_room, tid, False)
+            detail = await rm.build_host_team_detail_payload(
+                tid,
+                view_mode=view_mode,
+                focus_drone_id=focus_did,
+                last_code_hashes=None,
+                width=1280,
+                height=720,
+                quality=86,
+            )
         except RuntimeError as exc:
             return web.json_response({"error": str(exc)}, status=503)
-        frame_b64 = (
-            await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 1280, 720)
-            if rm.enable_camera_render
-            else None
+        if detail is None:
+            return web.json_response({"error": "Team not found"}, status=404)
+        return web.json_response(detail)
+
+    async def ws_host_monitor(req: web.Request) -> web.WebSocketResponse:
+        """Host-only live overseer stream pushing all teams' status, thumbnails, live lab feed, and live code."""
+        token = _get_token(req)
+        used_first_frame_auth = False
+        user: Optional[Dict[str, Any]] = None
+
+        if token:
+            user = db.get_user_by_token(token)
+            if not user:
+                raise web.HTTPUnauthorized(text="Invalid token")
+            if user.get("role") != "host":
+                raise web.HTTPForbidden(text="Host administrator privileges required")
+
+        ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=64 * 1024)
+        await ws.prepare(req)
+
+        if user is None:
+            used_first_frame_auth = True
+            try:
+                first_msg = await asyncio.wait_for(ws.receive(), timeout=5.0)
+            except asyncio.TimeoutError:
+                await ws.send_json({"type": "error", "code": "auth_timeout", "message": "Authentication timed out"})
+                await ws.close(code=4401, message=b"Auth timeout")
+                return ws
+
+            if first_msg.type != WSMsgType.TEXT:
+                await ws.send_json({"type": "error", "code": "unauthorized", "message": "First message must be auth JSON"})
+                await ws.close(code=4401, message=b"Unauthorized")
+                return ws
+
+            try:
+                auth_data = json.loads(first_msg.data)
+            except Exception:
+                await ws.send_json({"type": "error", "code": "bad_request", "message": "Malformed auth JSON"})
+                await ws.close(code=4400, message=b"Malformed JSON")
+                return ws
+
+            if not isinstance(auth_data, dict) or auth_data.get("type") != "auth":
+                await ws.send_json({"type": "error", "code": "unauthorized", "message": "Expected auth message"})
+                await ws.close(code=4401, message=b"Unauthorized")
+                return ws
+
+            token = str(auth_data.get("token", "")).strip()
+            user = db.get_user_by_token(token)
+            if not user:
+                await ws.send_json({"type": "error", "code": "unauthorized", "message": "Invalid or expired token"})
+                await ws.close(code=4401, message=b"Unauthorized")
+                return ws
+            if user.get("role") != "host":
+                await ws.send_json({"type": "error", "code": "forbidden", "message": "Host administrator privileges required"})
+                await ws.close(code=4403, message=b"Forbidden")
+                return ws
+
+        include_thumbs = req.query.get("include_thumbs", "1").lower() not in ("0", "false", "no")
+        thumb_view = req.query.get("thumb_view", "third_person")
+        monitor = HostMonitorClient(
+            ws=ws,
+            token=token,
+            user_id=user["user_id"],
+            username=user["username"],
+            include_thumbs=include_thumbs,
+            thumb_view=thumb_view,
         )
-        tel = await rm.run_in_gl(room.session.get_telemetry, True)
-        return web.json_response({
-            "team": team,
-            "drones": drones,
-            "telemetry": tel,
-            "preview_b64": frame_b64,
-        })
+        rm.host_monitors.add(monitor)
+
+        if used_first_frame_auth:
+            await ws.send_json({
+                "type": "auth_ok",
+                "scope": "host_monitor",
+                "user": {
+                    "user_id": user["user_id"],
+                    "username": user["username"],
+                    "role": user["role"],
+                },
+            })
+
+        async def _push_loop() -> None:
+            last_overview_ts = 0.0
+            last_detail_ts = 0.0
+            try:
+                while not monitor.closed and not ws.closed:
+                    now = time.monotonic()
+                    if not monitor.paused:
+                        overview_due = monitor.dirty_overview or (now - last_overview_ts >= 1.0)
+                        if overview_due:
+                            monitor.dirty_overview = False
+                            snap = await rm.build_host_overview_payload(
+                                include_thumbs=monitor.include_thumbs,
+                                thumb_view=monitor.thumb_view,
+                            )
+                            if monitor.closed or ws.closed:
+                                break
+                            await asyncio.wait_for(
+                                ws.send_json({"type": "host_snapshot", "data": snap}),
+                                timeout=3.0,
+                            )
+                            last_overview_ts = time.monotonic()
+
+                        if monitor.watch_team_id:
+                            w_room = rm.rooms.get(monitor.watch_team_id)
+                            w_running = bool(w_room and w_room.session.status == "running")
+                            detail_interval = 0.22 if w_running else 1.25
+                            if monitor.dirty_detail or (time.monotonic() - last_detail_ts >= detail_interval):
+                                monitor.dirty_detail = False
+                                detail = await rm.build_host_team_detail_payload(
+                                    monitor.watch_team_id,
+                                    view_mode=monitor.watch_view,
+                                    focus_drone_id=monitor.watch_drone_id,
+                                    last_code_hashes=monitor.last_code_hashes,
+                                    width=960,
+                                    height=540,
+                                    quality=82,
+                                )
+                                if monitor.closed or ws.closed:
+                                    break
+                                if detail is not None:
+                                    await asyncio.wait_for(
+                                        ws.send_json({"type": "host_team_detail", "data": detail}),
+                                        timeout=3.0,
+                                    )
+                                last_detail_ts = time.monotonic()
+
+                    next_wait = 0.22 if (monitor.watch_team_id and not monitor.paused) else 0.9
+                    monitor.wakeup.clear()
+                    try:
+                        await asyncio.wait_for(monitor.wakeup.wait(), timeout=next_wait)
+                    except asyncio.TimeoutError:
+                        pass
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                monitor.closed = True
+
+        push_task = asyncio.create_task(_push_loop())
+        try:
+            async for msg in ws:
+                if msg.type == WSMsgType.TEXT:
+                    try:
+                        data = json.loads(msg.data)
+                    except Exception:
+                        continue
+                    if not isinstance(data, dict):
+                        continue
+                    mtype = data.get("type")
+                    if mtype == "ping":
+                        await ws.send_json({
+                            "type": "pong",
+                            "ts": data.get("ts"),
+                            "server_time": round(time.time(), 3),
+                        })
+                    elif mtype == "set_options":
+                        if "include_thumbs" in data:
+                            monitor.include_thumbs = bool(data["include_thumbs"])
+                        if "thumb_view" in data and data["thumb_view"] in ("third_person", "top_down"):
+                            monitor.thumb_view = data["thumb_view"]
+                        if "paused" in data:
+                            monitor.paused = bool(data["paused"])
+                        if "watch_team_id" in data:
+                            new_tid = str(data["watch_team_id"]).strip() if data["watch_team_id"] else None
+                            if new_tid != monitor.watch_team_id:
+                                monitor.watch_team_id = new_tid
+                                monitor.last_code_hashes.clear()
+                        if "watch_view" in data and data["watch_view"] in VALID_VIEW_MODES and data["watch_view"] != "lidar":
+                            monitor.watch_view = data["watch_view"]
+                        if "watch_drone_id" in data:
+                            monitor.watch_drone_id = str(data["watch_drone_id"]).strip() if data["watch_drone_id"] else None
+                        if data.get("force_code_sync"):
+                            monitor.last_code_hashes.clear()
+                        monitor.trigger(overview=True, detail=bool(monitor.watch_team_id))
+                    elif mtype == "refresh":
+                        monitor.last_code_hashes.clear()
+                        monitor.trigger(overview=True, detail=bool(monitor.watch_team_id))
+                elif msg.type == WSMsgType.ERROR:
+                    break
+        finally:
+            monitor.closed = True
+            monitor.wakeup.set()
+            rm.host_monitors.discard(monitor)
+            push_task.cancel()
+            try:
+                await push_task
+            except (asyncio.CancelledError, Exception):
+                pass
+            await monitor.close()
+        return ws
 
     async def host_final_load(req: web.Request) -> web.Response:
         host = _require_host(req)
@@ -1078,6 +1230,7 @@ def create_app(
             tel = await rm.run_in_gl(arena.session.get_telemetry, True)
             arena.broadcast_event("status_changed", {"status": arena.session.status, "participating_teams": arena.participating_teams})
             await rm.broadcast_room_now("final_arena")
+            rm.notify_host_monitors()
             return web.json_response({
                 "ok": True,
                 "participating_teams": arena.participating_teams,
@@ -1097,6 +1250,7 @@ def create_app(
         host = _require_host(req)
         db.clear_results()
         db.add_audit_log(host["username"], "reset_leaderboard", "Cleared competition leaderboard")
+        rm.notify_host_monitors()
         return web.json_response({"ok": True})
 
     # ------------------------------------------------------------------
@@ -1174,6 +1328,7 @@ def create_app(
     app.router.add_post("/api/host/settings", host_settings_update)
     app.router.add_post("/api/host/room/{team_id}/control", host_room_control)
     app.router.add_get("/api/host/room/{team_id}/inspect", host_room_inspect)
+    app.router.add_get("/ws/host/monitor", ws_host_monitor)
     app.router.add_post("/api/host/final-arena/load", host_final_load)
     app.router.add_post("/api/host/final-arena/control", host_final_control)
     app.router.add_post("/api/host/reset-leaderboard", host_reset_leaderboard)

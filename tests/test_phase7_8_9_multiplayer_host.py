@@ -749,6 +749,79 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
                     break
             self.assertIsNotNone(post_reset_focus)
 
+    async def test_host_live_monitor_ws_overseer_security_and_live_code(self):
+        # Register a participant and create a team
+        u = await self._register("overseer_pilot")
+        hu = {"Authorization": f"Bearer {u['token']}"}
+        team = (await (await self.client.post("/api/teams/create", json={"name": "Alpha Lab"}, headers=hu)).json())["team"]
+        tid = team["team_id"]
+        drones = (await (await self.client.get("/api/team/drones", headers=hu)).json())["drones"]
+
+        # 1. Non-host participant MUST be rejected with 4403 Forbidden on /ws/host/monitor
+        async with self.client.ws_connect("/ws/host/monitor") as ws_bad:
+            await ws_bad.send_json({"type": "auth", "token": u["token"]})
+            err = await asyncio.wait_for(ws_bad.receive_json(), timeout=2.0)
+            self.assertEqual(err["type"], "error")
+            self.assertEqual(err["code"], "forbidden")
+            close_msg = await asyncio.wait_for(ws_bad.receive(), timeout=2.0)
+            self.assertEqual(close_msg.data, 4403)
+
+        # 2. Host connects to /ws/host/monitor, receives live snapshot, selects team, and receives live code updates
+        host = await self._login("host", "host123")
+        async with self.client.ws_connect("/ws/host/monitor") as ws_host:
+            await ws_host.send_json({"type": "auth", "token": host["token"]})
+            auth_ok = await asyncio.wait_for(ws_host.receive_json(), timeout=2.0)
+            self.assertEqual(auth_ok["type"], "auth_ok")
+            self.assertEqual(auth_ok["scope"], "host_monitor")
+
+            snap_msg = await asyncio.wait_for(ws_host.receive_json(), timeout=3.0)
+            self.assertEqual(snap_msg["type"], "host_snapshot")
+            rooms = snap_msg["data"]["rooms"]
+            alpha = next((r for r in rooms if r["team"]["team_id"] == tid), None)
+            self.assertIsNotNone(alpha)
+            self.assertGreaterEqual(alpha["drones"][0]["code_lines"], 1)
+
+            # Subscribe to live overseer detail for Alpha Lab
+            await ws_host.send_json({"type": "set_options", "watch_team_id": tid, "watch_view": "top_down"})
+            detail1 = None
+            for _ in range(8):
+                m = await asyncio.wait_for(ws_host.receive_json(), timeout=3.0)
+                if m.get("type") == "host_team_detail" and m["data"]["team"]["team_id"] == tid:
+                    detail1 = m["data"]
+                    break
+            self.assertIsNotNone(detail1, "Host should receive initial host_team_detail")
+            self.assertEqual(detail1["view_mode"], "top_down")
+            self.assertIn("def step", detail1["drones"][0]["code"])
+
+            # Participant edits and saves new code -> host monitor receives updated code live!
+            new_code = "def step(drone):\n    # HOST_LIVE_CODE_SENTINEL\n    drone.log('overseer check')\n"
+            r_save = await self.client.post(
+                "/api/team/drones",
+                json={"config": drones[0]["config"], "code": new_code},
+                headers=hu,
+            )
+            self.assertEqual(r_save.status, 200)
+
+            detail2 = None
+            for _ in range(12):
+                m = await asyncio.wait_for(ws_host.receive_json(), timeout=3.0)
+                if m.get("type") == "host_team_detail":
+                    d0 = m["data"]["drones"][0]
+                    if not d0.get("code_unchanged") and "HOST_LIVE_CODE_SENTINEL" in (d0.get("code") or ""):
+                        detail2 = m["data"]
+                        break
+            self.assertIsNotNone(detail2, "Host monitor should push newly saved participant code live")
+
+            # Ping/pong latency check
+            await ws_host.send_json({"type": "ping", "ts": 123456})
+            got_pong = False
+            for _ in range(8):
+                m = await asyncio.wait_for(ws_host.receive_json(), timeout=2.0)
+                if m.get("type") == "pong" and m.get("ts") == 123456:
+                    got_pong = True
+                    break
+            self.assertTrue(got_pong)
+
 
 if __name__ == "__main__":
     unittest.main()

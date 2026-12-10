@@ -194,10 +194,10 @@ window.ViewsSim = {
       ["lidar", "360° LiDAR"],
       ["top_down", "Top-down"],
     ];
-    const activePreset = (window.ApiClient && window.ApiClient.streamPreset) || "720p";
+    const activePreset = (window.ApiClient && window.ApiClient.streamPreset) || "1080p";
 
     return `
-      <div class="stack">
+      <div class="stack sim-lab-stack">
         <!-- Control Bar -->
         <div class="panel panel-compact row-between">
           <div class="row">
@@ -275,7 +275,9 @@ window.ViewsSim = {
                   <option value="540p" ${activePreset === "540p" ? "selected" : ""}>540p</option>
                   <option value="720p" ${activePreset === "720p" ? "selected" : ""}>720p HD</option>
                   <option value="1080p" ${activePreset === "1080p" ? "selected" : ""}>1080p FHD</option>
+                  <option value="1440p" ${activePreset === "1440p" ? "selected" : ""}>1440p QHD</option>
                 </select>
+                <button id="sim-wide-btn" type="button" class="btn btn-sm btn-outline" aria-pressed="false" title="Expand lab viewport across full window" onclick="SimController.toggleWideMode()">Wide</button>
                 <button id="sim-fullscreen-btn" type="button" class="btn btn-sm btn-outline" onclick="SimController.toggleFullscreen()">Fullscreen</button>
               </div>
             </div>

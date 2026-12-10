@@ -504,32 +504,32 @@ class TestPhase789MultiplayerHostLeaderboard(unittest.IsolatedAsyncioTestCase):
         r_info = await self.client.get("/api/server/info")
         self.assertEqual(r_info.status, 200)
         info = await r_info.json()
-        self.assertEqual(info["default_render_width"], 1280)
-        self.assertEqual(info["default_render_height"], 720)
-        self.assertEqual(info["max_render_width"], 1920)
-        self.assertEqual(info["max_render_height"], 1080)
+        self.assertEqual(info["default_render_width"], 1920)
+        self.assertEqual(info["default_render_height"], 1080)
+        self.assertEqual(info["max_render_width"], 2560)
+        self.assertEqual(info["max_render_height"], 1440)
 
-        # Verify WS auth + dynamic set_stream resolution switch updates sim_frame dimensions
+        # Verify WS auth + dynamic set_stream resolution switch (1080p -> 1440p QHD) updates sim_frame dimensions
         u = await self._register("hd_pilot")
         hu = {"Authorization": f"Bearer {u['token']}"}
         team = (await (await self.client.post("/api/teams/create", json={"name": "HDTeam"}, headers=hu)).json())["team"]
 
         async with self.client.ws_connect(f"/ws/room/{team['team_id']}") as ws:
-            await ws.send_json({"type": "auth", "token": u["token"], "width": 1280, "height": 720, "quality": 84})
+            await ws.send_json({"type": "auth", "token": u["token"], "width": 1920, "height": 1080, "quality": 90})
             self.assertEqual((await ws.receive_json())["type"], "auth_ok")
             init = await ws.receive_json()
             self.assertEqual(init["type"], "sim_frame")
-            self.assertEqual(init["render_width"], 1280)
-            self.assertEqual(init["render_height"], 720)
+            self.assertEqual(init["render_width"], 1920)
+            self.assertEqual(init["render_height"], 1080)
 
-            await ws.send_json({"type": "set_stream", "width": 1920, "height": 1080, "quality": 88})
-            got_fhd = False
+            await ws.send_json({"type": "set_stream", "width": 2560, "height": 1440, "quality": 90})
+            got_qhd = False
             for _ in range(8):
                 m = await asyncio.wait_for(ws.receive_json(), timeout=2.0)
-                if m.get("type") == "sim_frame" and m.get("render_width") == 1920 and m.get("render_height") == 1080:
-                    got_fhd = True
+                if m.get("type") == "sim_frame" and m.get("render_width") == 2560 and m.get("render_height") == 1440:
+                    got_qhd = True
                     break
-            self.assertTrue(got_fhd, "Client should receive updated 1920x1080 sim_frame after set_stream")
+            self.assertTrue(got_qhd, "Client should receive updated 2560x1440 sim_frame after set_stream")
 
     async def test_live_multi_drone_ws_spawn_focus_delete_and_running_restart(self):
         # Verify neutral/cool Final Arena palette (zero purple/violet/indigo hexes)

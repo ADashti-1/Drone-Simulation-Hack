@@ -384,6 +384,12 @@ kbd {
   display: flex;
   flex-direction: column;
 }
+.view-container.view-container-sim {
+  padding: 16px 20px 24px;
+}
+.sim-lab-stack {
+  gap: 12px;
+}
 
 /* Graphite Panels */
 .panel {
@@ -424,7 +430,7 @@ kbd {
 .grid-dash { display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 16px; align-items: start; }
 .grid-team { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.25fr); gap: 16px; align-items: start; }
 .grid-builder { display: grid; grid-template-columns: 308px minmax(0, 1fr) 304px; gap: 16px; align-items: start; }
-.grid-sim { display: grid; grid-template-columns: minmax(0, 1fr) 392px; gap: 16px; align-items: start; }
+.grid-sim { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
 
 .stack { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
 .stack-sm { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
@@ -1425,9 +1431,23 @@ table.data-table.table-compact th {
 .sim-viewport-wrap:fullscreen {
   width: 100vw;
   height: 100vh;
+  max-height: none;
   border: none;
   border-radius: 0;
   background: #000000;
+}
+body.sim-wide .app-shell {
+  grid-template-columns: minmax(0, 1fr);
+}
+body.sim-wide .sidebar {
+  display: none;
+}
+body.sim-wide .grid-sim {
+  grid-template-columns: minmax(0, 1fr);
+}
+body.sim-wide .sim-viewport-wrap {
+  width: min(100%, calc((100vh - 208px) * 16 / 9));
+  margin: 0 auto;
 }
 .sim-viewport-wrap img, .sim-viewport-wrap canvas {
   width: 100%;
@@ -1709,7 +1729,8 @@ table.data-table.table-compact th {
   .topbar .topbar-meta,
   .topbar-sep,
   #pwa-install-btn,
-  #topbar-sim-cta { display: none !important; }
+  #topbar-sim-cta,
+  #sim-wide-btn { display: none !important; }
   .server-pill { max-width: 128px; }
   .view-container { padding: 16px 16px 24px; }
   .sidebar {

@@ -62,15 +62,17 @@ class TestPhase5Tracks(unittest.TestCase):
             )
             self.assertGreater(sess.scorer.state.total_score, 100.0)
 
-            # Verify native HD 720p/1080p rendering and raw CV sensor feed
+            # Verify native HD 720p / Full HD 1080p / QHD 1440p rendering, top-down overview, and raw CV sensor feed
             import base64
             import cv2
-            hd_b64 = sess.render_view_jpeg_b64("third_person", 1280, 720, jpeg_quality=85)
-            fhd_b64 = sess.render_view_jpeg_b64("drone_fpv", 1920, 1080, jpeg_quality=86)
-            raw_b64 = sess.render_view_jpeg_b64("drone_fpv_sensor", 1280, 720, jpeg_quality=84)
+            hd_b64 = sess.render_view_jpeg_b64("third_person", 1280, 720, jpeg_quality=86)
+            fhd_b64 = sess.render_view_jpeg_b64("drone_fpv", 1920, 1080, jpeg_quality=90)
+            qhd_b64 = sess.render_view_jpeg_b64("top_down", 2560, 1440, jpeg_quality=90)
+            raw_b64 = sess.render_view_jpeg_b64("drone_fpv_sensor", 1280, 720, jpeg_quality=86)
             for label, b64_img, exp_w, exp_h in (
                 ("720p", hd_b64, 1280, 720),
                 ("1080p", fhd_b64, 1920, 1080),
+                ("1440p_topdown", qhd_b64, 2560, 1440),
                 ("raw_cv", raw_b64, 1280, 720),
             ):
                 self.assertIsNotNone(b64_img, label)

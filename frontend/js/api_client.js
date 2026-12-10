@@ -2,12 +2,13 @@
 window.ApiClient = (function () {
   const STORAGE_SERVER_KEY = "dronesim_server_url";
   const STORAGE_TOKEN_KEY = "aero_token";
-  const STORAGE_STREAM_KEY = "dronesim_stream_preset";
+  const STORAGE_STREAM_KEY = "dronesim_stream_preset_v2";
 
   const STREAM_PRESETS = {
-    "540p": { id: "540p", label: "540p", width: 960, height: 540, quality: 80, fps: 20 },
-    "720p": { id: "720p", label: "720p HD", width: 1280, height: 720, quality: 84, fps: 20 },
-    "1080p": { id: "1080p", label: "1080p FHD", width: 1920, height: 1080, quality: 88, fps: 20 },
+    "540p": { id: "540p", label: "540p", width: 960, height: 540, quality: 82, fps: 20 },
+    "720p": { id: "720p", label: "720p HD", width: 1280, height: 720, quality: 86, fps: 20 },
+    "1080p": { id: "1080p", label: "1080p FHD", width: 1920, height: 1080, quality: 90, fps: 20 },
+    "1440p": { id: "1440p", label: "1440p QHD", width: 2560, height: 1440, quality: 90, fps: 18 },
   };
 
   function loadInitialStreamPreset() {
@@ -15,7 +16,7 @@ window.ApiClient = (function () {
       const saved = localStorage.getItem(STORAGE_STREAM_KEY);
       if (saved && STREAM_PRESETS[saved]) return saved;
     } catch {}
-    return "720p";
+    return "1080p";
   }
 
   function normalizeServerUrl(raw) {
@@ -130,7 +131,7 @@ window.ApiClient = (function () {
     }
 
     getStreamPresetConfig() {
-      return STREAM_PRESETS[this.streamPreset] || STREAM_PRESETS["720p"];
+      return STREAM_PRESETS[this.streamPreset] || STREAM_PRESETS["1080p"];
     }
 
     setStreamPreset(presetId) {

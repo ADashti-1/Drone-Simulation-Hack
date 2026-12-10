@@ -720,7 +720,13 @@ window.App = {
     document.getElementById("page-title").textContent = titles[view] || view;
 
     const vc = document.getElementById("view-container");
-    if (vc) vc.classList.toggle("view-container-ide", view === "ide");
+    if (vc) {
+      vc.classList.toggle("view-container-ide", view === "ide");
+      vc.classList.toggle("view-container-sim", view === "sim");
+    }
+    if (view !== "sim") {
+      document.body.classList.remove("sim-wide");
+    }
 
     if (view === "leaderboard") {
       this.render();

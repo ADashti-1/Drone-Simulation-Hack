@@ -1054,7 +1054,7 @@ def create_app(
         except RuntimeError as exc:
             return web.json_response({"error": str(exc)}, status=503)
         frame_b64 = (
-            await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 960, 540)
+            await rm.run_in_gl(room.session.render_view_jpeg_b64, "third_person", 1280, 720)
             if rm.enable_camera_render
             else None
         )

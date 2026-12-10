@@ -16,6 +16,7 @@ from aiohttp import web
 from ..competition.database import HackathonDatabase
 from ..competition.settings import CompetitionSettings
 from ..engine.session import SimulationSession
+from .config import MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH
 from ..hardware.config import (
     DroneConfig,
     create_default_track_a_drone,
@@ -56,9 +57,9 @@ class ConnectedClient:
         view_mode: str = "third_person",
         focus_drone_id: Optional[str] = None,
         stream_fps: float = 20.0,
-        jpeg_quality: int = 84,
-        render_width: int = 1280,
-        render_height: int = 720,
+        jpeg_quality: int = 90,
+        render_width: int = 1920,
+        render_height: int = 1080,
     ) -> None:
         self.ws = ws
         self.token = token
@@ -72,8 +73,8 @@ class ConnectedClient:
         self.orbit_distance: float = 4.2
         self.stream_fps: float = max(1.0, min(30.0, float(stream_fps)))
         self.jpeg_quality: int = max(40, min(95, int(jpeg_quality)))
-        self.render_width: int = max(320, min(1920, int(render_width))) & ~1
-        self.render_height: int = max(180, min(1080, int(render_height))) & ~1
+        self.render_width: int = max(320, min(MAX_RENDER_WIDTH, int(render_width))) & ~1
+        self.render_height: int = max(180, min(MAX_RENDER_HEIGHT, int(render_height))) & ~1
         self.last_sent_ts: float = 0.0
         self.dirty: bool = True
 
@@ -187,17 +188,17 @@ class RoomManager:
         db: HackathonDatabase,
         enable_camera_render: bool = True,
         stream_fps: float = 20.0,
-        render_width: int = 1280,
-        render_height: int = 720,
-        jpeg_quality: int = 84,
+        render_width: int = 1920,
+        render_height: int = 1080,
+        jpeg_quality: int = 90,
         max_rooms: int = 32,
         room_idle_ttl_s: float = 900.0,
     ) -> None:
         self.db = db
         self.enable_camera_render = enable_camera_render
         self.stream_fps = max(2.0, min(30.0, float(stream_fps)))
-        self.render_width = max(320, min(1920, int(render_width))) & ~1
-        self.render_height = max(180, min(1080, int(render_height))) & ~1
+        self.render_width = max(320, min(MAX_RENDER_WIDTH, int(render_width))) & ~1
+        self.render_height = max(180, min(MAX_RENDER_HEIGHT, int(render_height))) & ~1
         self.jpeg_quality = max(40, min(95, int(jpeg_quality)))
         self.max_rooms = max(1, int(max_rooms))
         self.room_idle_ttl_s = max(30.0, float(room_idle_ttl_s))
@@ -555,9 +556,9 @@ class RoomManager:
         azimuth: float,
         elevation: float,
         distance: float,
-        jpeg_quality: int = 84,
-        width: int = 1280,
-        height: int = 720,
+        jpeg_quality: int = 90,
+        width: int = 1920,
+        height: int = 1080,
     ) -> Optional[str]:
         """Render a frame with per-client camera/focus overrides (compatible pre- and post-merge)."""
         if not self.enable_camera_render or view_mode == "lidar":

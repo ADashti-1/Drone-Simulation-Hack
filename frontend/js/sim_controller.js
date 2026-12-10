@@ -50,6 +50,7 @@ window.SimController = (function () {
       this._fps = 0;
       this._renderRes = null;
       this._touchPinchDist = null;
+      this._wideMode = false;
     }
 
     resetForRoomSwitch() {
@@ -170,6 +171,8 @@ window.SimController = (function () {
         });
       }
 
+      document.body.classList.toggle("sim-wide", !!this._wideMode);
+      this._syncWideButton();
       this.syncFleetHeader();
       this.setPendingRestart(this._pendingRestart);
       this.patchAll();
@@ -181,7 +184,24 @@ window.SimController = (function () {
       this._lastFleetKeys = "";
       this.orbitState.dragging = false;
       this._scrubberDragging = false;
+      document.body.classList.remove("sim-wide");
       this.mounted = false;
+    }
+
+    _syncWideButton() {
+      const btn = document.getElementById("sim-wide-btn");
+      if (!btn) return;
+      const active = !!this._wideMode;
+      btn.textContent = active ? "Standard" : "Wide";
+      btn.classList.toggle("btn-active", active);
+      btn.classList.toggle("btn-outline", !active);
+      btn.setAttribute("aria-pressed", String(active));
+    }
+
+    toggleWideMode() {
+      this._wideMode = !this._wideMode;
+      document.body.classList.toggle("sim-wide", this._wideMode);
+      this._syncWideButton();
     }
 
     setPendingRestart(pending) {

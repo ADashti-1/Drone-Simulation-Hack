@@ -78,9 +78,9 @@ When `$PORT` is injected by a container/PaaS platform, `run_server.py` automatic
 | `--cors-origins` | `DRONESIM_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--trust-proxy` | `DRONESIM_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` behind a reverse proxy |
 | `--fps` | `DRONESIM_FPS` | `20` | Maximum WebSocket stream FPS (`2`–`30`) |
-| `--render-width` | `DRONESIM_RENDER_WIDTH` | `1280` | Default MuJoCo stream width in pixels (`320`–`1920`) |
-| `--render-height` | `DRONESIM_RENDER_HEIGHT` | `720` | Default MuJoCo stream height in pixels (`180`–`1080`) |
-| `--jpeg-quality` | `DRONESIM_JPEG_QUALITY` | `84` | Default JPEG stream quality (`40`–`95`) |
+| `--render-width` | `DRONESIM_RENDER_WIDTH` | `1920` | Default MuJoCo stream width in pixels (`320`–`2560`) |
+| `--render-height` | `DRONESIM_RENDER_HEIGHT` | `1080` | Default MuJoCo stream height in pixels (`180`–`1440`) |
+| `--jpeg-quality` | `DRONESIM_JPEG_QUALITY` | `90` | Default JPEG stream quality (`40`–`95`) |
 | `--max-rooms` | `DRONESIM_MAX_ROOMS` | `32` | Maximum concurrent active team rooms |
 | `--room-idle-ttl` | `DRONESIM_ROOM_IDLE_TTL_S` | `900` | Seconds before idle rooms with 0 viewers are closed |
 | `--ssl-cert`, `--ssl-key` | `DRONESIM_SSL_CERT`, `DRONESIM_SSL_KEY` | unset | Optional direct TLS certificate and key (PEM) |
@@ -101,7 +101,7 @@ DroneSim ships as an installable Progressive Web App (`manifest.json`, `sw.js`, 
   ```bash
   ./launch.sh
   ```
-  Starts the HD MuJoCo backend, opens a Cloudflare HTTPS/WSS tunnel, updates Firebase Hosting (`https://dronesim-flight-lab.web.app`) to point to it, and stops both cleanly on `Ctrl+C`. Use `./launch.sh --local-only` to run offline without a tunnel.
+  Starts the Full HD (`1920x1080`, up to `2560x1440` QHD via `--res 1440p`) MuJoCo backend, opens a Cloudflare HTTPS/WSS tunnel, updates Firebase Hosting (`https://dronesim-flight-lab.web.app`) to point to it, and stops both cleanly on `Ctrl+C`. Use `./launch.sh --local-only` to run offline without a tunnel.
 - **Firebase Hosting + Permanent Cloud Backend (Cloud Run / Render / Fly.io / VPS):**
   ```bash
   ./scripts/deploy_firebase.sh https://your-backend.example.com

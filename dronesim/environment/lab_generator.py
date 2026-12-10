@@ -264,9 +264,9 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
     hx, hy = L * 0.5, W * 0.5
 
     assets = """
-    <texture name="tex_floor" type="2d" builtin="checker" width="512" height="512"
-             rgb1="0.22 0.24 0.27" rgb2="0.18 0.20 0.23" mark="edge" markrgb="0.30 0.34 0.38"/>
-    <texture name="tex_wall" type="2d" builtin="flat" width="256" height="256" rgb1="0.28 0.30 0.34"/>
+    <texture name="tex_floor" type="2d" builtin="checker" width="1024" height="1024"
+             rgb1="0.28 0.30 0.33" rgb2="0.23 0.25 0.28" mark="edge" markrgb="0.36 0.39 0.43"/>
+    <texture name="tex_wall" type="2d" builtin="flat" width="256" height="256" rgb1="0.34 0.36 0.40"/>
     <texture name="tex_wood" type="2d" builtin="gradient" width="256" height="256"
              rgb1="0.48 0.35 0.23" rgb2="0.41 0.29 0.19"/>
     <material name="mat_floor" texture="tex_floor" texrepeat="16 12" roughness="0.45" reflectance="0.08"/>
@@ -300,19 +300,19 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
     under_spots: List[Tuple[float, float, float]] = []
 
     # Overhead industrial laboratory lighting (multiple soft directional + overhead lights)
-    lines.append(f'<light name="lab_light_main" pos="0 0 {H - 0.2:.2f}" dir="0 0 -1" diffuse="0.78 0.80 0.84" specular="0.30 0.30 0.32" directional="false" castshadow="true"/>')
-    lines.append(f'<light name="lab_light_west" pos="{-hx*0.5:.2f} {-hy*0.35:.2f} {H - 0.3:.2f}" dir="0.15 0.1 -1" diffuse="0.45 0.47 0.50" specular="0.18 0.18 0.20" castshadow="false"/>')
-    lines.append(f'<light name="lab_light_east" pos="{hx*0.5:.2f} {hy*0.35:.2f} {H - 0.3:.2f}" dir="-0.15 -0.1 -1" diffuse="0.45 0.47 0.50" specular="0.18 0.18 0.20" castshadow="false"/>')
+    lines.append(f'<light name="lab_light_main" pos="0 0 {H - 0.2:.2f}" dir="0 0 -1" diffuse="0.92 0.94 0.96" specular="0.32 0.32 0.34" directional="false" castshadow="true"/>')
+    lines.append(f'<light name="lab_light_west" pos="{-hx*0.5:.2f} {-hy*0.35:.2f} {H - 0.3:.2f}" dir="0.15 0.1 -1" diffuse="0.58 0.60 0.63" specular="0.20 0.20 0.22" castshadow="false"/>')
+    lines.append(f'<light name="lab_light_east" pos="{hx*0.5:.2f} {hy*0.35:.2f} {H - 0.3:.2f}" dir="-0.15 -0.1 -1" diffuse="0.58 0.60 0.63" specular="0.20 0.20 0.22" castshadow="false"/>')
 
-    # Floor & Ceiling
+    # Floor & Ceiling (ceiling + overhead LEDs placed in group 2 so top-down camera hides them cleanly)
     lines.append(f'<geom name="lab_floor" type="plane" size="{hx + 2:.2f} {hy + 2:.2f} 0.1" material="mat_floor" friction="1.0 0.02 0.01"/>')
-    lines.append(f'<geom name="lab_ceiling" type="box" pos="0 0 {H + 0.06:.2f}" size="{hx + 0.2:.2f} {hy + 0.2:.2f} 0.06" material="mat_ceiling"/>')
+    lines.append(f'<geom name="lab_ceiling" type="box" group="2" pos="0 0 {H + 0.06:.2f}" size="{hx + 0.2:.2f} {hy + 0.2:.2f} 0.06" material="mat_ceiling"/>')
 
     # Overhead LED fixture bars (visual only)
     for lx in (-hx * 0.55, 0.0, hx * 0.55):
         for ly in (-hy * 0.42, hy * 0.42):
             lines.append(
-                f'<geom name="lab_led_{lx:.1f}_{ly:.1f}" type="box" pos="{lx:.2f} {ly:.2f} {H - 0.04:.2f}" '
+                f'<geom name="lab_led_{lx:.1f}_{ly:.1f}" type="box" group="2" pos="{lx:.2f} {ly:.2f} {H - 0.04:.2f}" '
                 f'size="1.4 0.12 0.025" material="mat_led_strip" contype="0" conaffinity="0"/>'
             )
 
@@ -328,16 +328,16 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
     lines.append(f'<geom name="lab_trim_s" type="box" pos="0 {-hy + 0.01:.2f} 0.95" size="{hx:.2f} 0.015 0.04" material="mat_wall_trim" contype="0" conaffinity="0"/>')
     lines.append(f'<geom name="lab_window_n" type="box" pos="0 {hy - 0.015:.2f} 2.35" size="{hx*0.48:.2f} 0.015 0.72" rgba="0.14 0.22 0.30 0.7" contype="0" conaffinity="0"/>')
 
-    # Launchpad visual mat on West side of lab (clear multi-drone takeoff zone, low-saturation border)
+    # Launchpad visual mat on West side of lab (vertically separated layers to avoid Z-fighting)
     spawn_x = -hx + 2.3
     spawn_y = 0.0
     lines.append(
-        f'<geom name="lab_launchpad" type="box" pos="{spawn_x:.2f} {spawn_y:.2f} 0.004" '
-        f'size="1.45 2.45 0.004" rgba="0.12 0.15 0.20 1" contype="0" conaffinity="0"/>'
+        f'<geom name="lab_launchpad" type="box" pos="{spawn_x:.2f} {spawn_y:.2f} 0.002" '
+        f'size="1.48 2.48 0.002" rgba="0.15 0.17 0.21 1" contype="0" conaffinity="0"/>'
     )
     lines.append(
-        f'<geom name="lab_launchpad_border" type="box" pos="{spawn_x:.2f} {spawn_y:.2f} 0.005" '
-        f'size="1.35 2.35 0.003" rgba="0.22 0.30 0.38 0.45" contype="0" conaffinity="0"/>'
+        f'<geom name="lab_launchpad_border" type="box" pos="{spawn_x:.2f} {spawn_y:.2f} 0.006" '
+        f'size="1.36 2.36 0.0015" rgba="0.23 0.27 0.33 1" contype="0" conaffinity="0"/>'
     )
 
     # Perimeter Workbenches along North & South walls
@@ -443,8 +443,11 @@ def generate_lab_mjcf(config: LabConfig) -> LabLayout:
             )
             obstacles.append(BoxVolume(f"cone_{c_idx}", cx, cy, 0.24, 0.16, 0.16, 0.26, "clutter"))
 
-    # Top-down overview camera + wide lab spectator camera
-    lines.append(f'<camera name="cam_topdown" pos="0 0 {H - 0.15:.2f}" xyaxes="1 0 0 0 1 0" fovy="82"/>')
+    # Top-down overview camera sized to frame the entire lab floor in 16:9 (ceiling group 2 hidden in top-down renders)
+    top_fovy = 54.0
+    tan_half = math.tan(math.radians(top_fovy * 0.5))
+    top_z = max(W / (2.0 * tan_half), (L / (16.0 / 9.0)) / (2.0 * tan_half)) * 1.08 + 0.45
+    lines.append(f'<camera name="cam_topdown" pos="0 0 {top_z:.2f}" xyaxes="1 0 0 0 1 0" fovy="{top_fovy:.1f}"/>')
     lines.append(f'<camera name="cam_spectator" pos="{-hx + 0.8:.2f} {-hy + 0.9:.2f} {H - 0.9:.2f}" xyaxes="0.72 -0.69 0 0.28 0.30 0.91" fovy="62"/>')
 
     bounds = (

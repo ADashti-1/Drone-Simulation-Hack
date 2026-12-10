@@ -24,6 +24,15 @@ from ..physics.propulsion import QuadcopterPropulsionModel
 from ..sensors.sensor_suite import DroneSensorSuite
 
 
+MAX_RENDER_WIDTH = 2560
+MAX_RENDER_HEIGHT = 1440
+_JPEG_CHROMA_444: Tuple[int, ...] = (
+    (int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR), int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444))
+    if hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444")
+    else ()
+)
+
+
 class SimulationSession:
     """Single authoritative simulation instance shared by all clients in a room or final arena."""
 
@@ -78,6 +87,9 @@ class SimulationSession:
         self._cam_renderer: Optional[mujoco.Renderer] = None
         self._view_scene_option = mujoco.MjvOption()
         self._view_scene_option.sitegroup[:] = 0
+        self._topdown_scene_option = mujoco.MjvOption()
+        self._topdown_scene_option.sitegroup[:] = 0
+        self._topdown_scene_option.geomgroup[2] = 0  # hide lab ceiling & LED strips in overhead view
 
         self._autonomy_interval_s = 0.024  # ~42 Hz autonomy loop (physics runs at 250 Hz)
         self._last_autonomy_t = -1.0
@@ -433,8 +445,8 @@ class SimulationSession:
     def _get_main_renderer(self, width: int, height: int) -> Tuple[mujoco.Renderer, int, int]:
         """Return a cached native-resolution MuJoCo renderer clamped to model offscreen buffer bounds."""
         assert self.world is not None
-        max_w = max(320, int(self.world.model.vis.global_.offwidth) or 1280)
-        max_h = max(180, int(self.world.model.vis.global_.offheight) or 720)
+        max_w = max(320, int(self.world.model.vis.global_.offwidth) or 1920)
+        max_h = max(180, int(self.world.model.vis.global_.offheight) or 1080)
         rw = max(320, min(max_w, int(width))) & ~1
         rh = max(180, min(max_h, int(height))) & ~1
         key = (rw, rh)
@@ -455,13 +467,13 @@ class SimulationSession:
     def render_view_jpeg_b64(
         self,
         view_mode: str = "third_person",
-        width: int = 1280,
-        height: int = 720,
+        width: int = 1920,
+        height: int = 1080,
         focus_drone_id: Optional[str] = None,
         azimuth: Optional[float] = None,
         elevation: Optional[float] = None,
         distance: Optional[float] = None,
-        jpeg_quality: int = 84,
+        jpeg_quality: int = 90,
     ) -> Optional[str]:
         """Render requested view mode at native resolution as base64 JPEG without mutating shared camera state.
 
@@ -482,8 +494,8 @@ class SimulationSession:
                 else self.focus_drone_id
             )
             quality = max(30, min(95, int(jpeg_quality)))
-            req_w = max(320, min(1920, int(width)))
-            req_h = max(180, min(1080, int(height)))
+            req_w = max(320, min(MAX_RENDER_WIDTH, int(width)))
+            req_h = max(180, min(MAX_RENDER_HEIGHT, int(height)))
 
             if view_mode == "drone_fpv_sensor":
                 suite = self.sensors.get(target_did) or next(iter(self.sensors.values()), None)
@@ -501,14 +513,16 @@ class SimulationSession:
                         x0 = (req_w - out_w) // 2
                         canvas[y0 : y0 + out_h, x0 : x0 + out_w] = scaled
                         bgr = cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
-                        ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), max(quality, 82)])
+                        ok, enc = cv2.imencode(
+                            ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), max(quality, 86), *_JPEG_CHROMA_444]
+                        )
                         return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
 
             renderer, rw, rh = self._get_main_renderer(req_w, req_h)
 
             if view_mode == "top_down":
                 renderer.update_scene(
-                    self.world.data, camera="cam_topdown", scene_option=self._view_scene_option
+                    self.world.data, camera="cam_topdown", scene_option=self._topdown_scene_option
                 )
             elif view_mode in ("drone_fpv", "drone_fpv_secondary", "drone_fpv_sensor"):
                 handle = self.world.drones.get(target_did) or next(iter(self.world.drones.values()))
@@ -538,7 +552,7 @@ class SimulationSession:
             if rgb.shape[1] != req_w or rgb.shape[0] != req_h:
                 rgb = cv2.resize(rgb, (req_w, req_h), interpolation=cv2.INTER_AREA)
             bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality, *_JPEG_CHROMA_444])
             return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
 
     def get_telemetry(self, include_privileged_host_info: bool = False) -> Dict[str, Any]:

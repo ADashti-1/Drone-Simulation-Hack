@@ -1,303 +1,153 @@
 # Drone Simulation Hack
 
-**A multiplayer autonomous drone robotics hackathon powered by MuJoCo.**
+Multiplayer autonomous quadcopter simulator and hackathon platform built on MuJoCo, Python, and aiohttp.
 
-Build your drone. Write its intelligence. Discover an unknown environment. Compete.
+Participants design modular quadcopters (frames, motors, props, ESCs, flight controllers, batteries, sensors, grippers), write sandboxed Python autonomy code in the browser IDE, and compete in isolated team rooms or a shared Final Arena across two tracks:
 
-Drone Simulation Hack is a physics-based robotics simulation platform where participants design custom autonomous drones, configure hardware and sensors, develop Python-based autonomy systems, and compete in realistic laboratory environments.
-
-Built around MuJoCo, the platform aims to provide a realistic engineering environment where drone performance depends on hardware selection, sensor capabilities, control algorithms and autonomous decision-making.
-
-Rather than controlling a pre-built drone, participants engineer their own solution.
+- **Track A — Hoop Navigation:** Take off in a procedurally generated robotics lab, locate randomized hoops using onboard camera and/or 360° LiDAR, and fly cleanly through each hoop while avoiding collisions.
+- **Track B — Object Retrieval:** Equip a 2-finger servo gripper, discover target objects placed on floors/benches/shelves, physically grasp and lift them using MuJoCo contact friction, and deliver them into drop-off zones.
 
 ---
 
-## Competition Tracks
+## Requirements & Installation
 
-### Track A — Autonomous Hoop Navigation
+Python 3.10+ is recommended.
 
-Design an autonomous quadcopter capable of navigating through randomly positioned hoops inside a cluttered laboratory environment.
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
 
-Drones must independently:
+Core dependencies (see `requirements.txt`): `mujoco`, `aiohttp`, `numpy`, `scipy`, `opencv-python-headless`, `Pillow`, `psutil`.
 
-- Detect hoops using onboard cameras and LiDAR.
-- Estimate the relative position and orientation of targets.
-- Plan flight trajectories.
-- Navigate through hoop centres.
-- Avoid obstacles and collisions.
-- Discover and navigate towards subsequent hoops.
+### Headless Linux Rendering
 
-Hoop positions, orientations and spacing are procedurally generated, ensuring that participants cannot simply memorise a predetermined route.
-
-**Objective:** Successfully navigate through as many hoops as possible while maintaining stability, avoiding collisions and managing battery consumption.
-
-### Track B — Autonomous Object Retrieval
-
-Design a drone equipped with a physical gripper capable of locating, collecting and transporting objects.
-
-Drones must independently:
-
-- Search the laboratory environment.
-- Detect and identify objects using onboard sensors.
-- Estimate object positions.
-- Approach and align with targets.
-- Physically grasp objects using a simulated gripper.
-- Transport objects to designated drop-off zones.
-- Release objects and verify successful delivery.
-
-Objects have different shapes, sizes, masses and positions.
-
-**Objective:** Successfully retrieve and deliver as many objects as possible while maintaining control and minimising failures.
+`run_server.py` automatically sets `MUJOCO_GL=egl` on Linux when `DISPLAY` / `WAYLAND_DISPLAY` are unset. You can override this explicitly (`MUJOCO_GL=egl`, `glfw`, or `osmesa`) or run without camera rendering via `--no-render`.
 
 ---
 
-## Build Your Own Drone
+## Running Locally
 
-Participants can configure their own drone using a modular hardware catalogue.
+```bash
+python run_server.py
+```
 
-The selected components directly influence simulated physical performance.
+By default the server listens on `http://127.0.0.1:8080` and stores state in `data/hackathon.db`.
 
-### Hardware
+- **Default host admin account:** username `host` (set a custom password via `--host-password` or `DRONESIM_HOST_PASSWORD`; the built-in local dev default is `host123`).
+- **Participants:** register in the UI, create a team (or join via invite code), configure one or more drones, write autonomy code in the Python IDE, and run simulations in Simulation Lab.
 
-| Component | Configurations |
-|---|---|
-| Frames | 3", 5", 7", 9", 12" |
-| Motors | Different KV ratings, thrust and torque characteristics |
-| Propellers | Multiple diameters and aerodynamic configurations |
-| ESCs | Different voltage and current ratings |
-| Batteries | 2S, 3S and 4S LiPo, multiple capacities |
-| Flight controllers | Different processing and sensor capabilities |
-| Grippers | Servo-operated and alternative gripping mechanisms |
+### Multi-Drone Fleet Workflow
 
-### Sensors
+Teams can run between 1 and `max_drones_per_team` drones concurrently in their private Simulation Lab and in the Final Arena:
 
-Participants can select and configure:
-
-- Raspberry Pi Camera Module configurations.
-- Wide-angle and ultrawide cameras.
-- Raspberry Pi HQ Camera with different lenses.
-- 360-degree planar LiDAR.
-- Ultrasonic distance sensors.
-- IMU (accelerometer and gyroscope).
-- Barometer.
-
-Sensors simulate realistic noise, latency, measurement limitations and environmental effects.
-
-Different hardware configurations create genuine engineering trade-offs between performance, weight, power consumption, cost and sensing capability.
+- **Adding and removing drones:** Add or remove drones directly from Simulation Lab, Drone Builder, Dashboard, Python IDE, or Team Room. Each new drone defaults to the active track's starter autonomy script.
+- **Immediate pad spawn vs. active runs:** When the room is idle, stopped, completed, or in an error state, adding or removing a drone rebuilds the physics world and streams an updated frame to connected browsers immediately. When a simulation is running or paused, the active run continues uninterrupted and Simulation Lab shows a `Reset & spawn fleet` action to apply the updated fleet on demand.
+- **Script synchronization:** Use `Apply script to all` in Simulation Lab or Python IDE (or `apply_to_all: true` on `POST /api/team/drones`) to update the autonomy script across every drone in the team fleet atomically.
 
 ---
 
-## Python Autonomy
+## Web & Remote Deployment
 
-Participants supply their own Python code to control their drones.
+The server supports LAN, cloud/PaaS, and reverse-proxy HTTPS/WSS deployments out of the box.
 
-The platform is designed to support autonomous robotics development using common libraries and approaches, including:
+### Example: Public / Container Launch
 
-- NumPy
-- OpenCV
-- SciPy
-- PyTorch
-- Scikit-learn
+```bash
+export DRONESIM_HOST=0.0.0.0
+export DRONESIM_PORT=8080
+export DRONESIM_HOST_PASSWORD="change-me-to-a-strong-password"
+export DRONESIM_CORS_ORIGINS="https://your-frontend.example.com"
+export DRONESIM_TRUST_PROXY=true
+python run_server.py
+```
 
-Potential applications include:
+When `$PORT` is injected by a container/PaaS platform, `run_server.py` automatically binds `0.0.0.0:$PORT`.
 
-- Computer vision.
-- Object detection.
-- Visual servoing.
-- LiDAR processing.
-- Sensor fusion.
-- PID control.
-- SLAM.
-- Trajectory planning.
-- Reinforcement learning.
-- Autonomous grasping.
+### CLI Flags & Environment Variables
 
-### Sensor-based control
+| CLI Flag | Environment Variable | Default | Description |
+|---|---|---|---|
+| `--host` | `DRONESIM_HOST` / `HOST` | `127.0.0.1` (`0.0.0.0` if `PORT` set) | Bind address |
+| `--port` | `DRONESIM_PORT` / `PORT` | `8080` | HTTP/WebSocket port |
+| `--db` | `DRONESIM_DB_PATH` / `DRONESIM_DB` | `data/hackathon.db` | SQLite database path |
+| `--host-user` | `DRONESIM_HOST_USER` | `host` | Host admin username |
+| `--host-password` | `DRONESIM_HOST_PASSWORD` | `host123` (dev default) | Host admin password |
+| `--no-render` | `DRONESIM_ENABLE_RENDER=false` | `false` | Disable MuJoCo camera rendering |
+| `--cors-origins` | `DRONESIM_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
+| `--trust-proxy` | `DRONESIM_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` behind a reverse proxy |
+| `--fps` | `DRONESIM_FPS` | `30` | Maximum WebSocket stream FPS (`2`–`60`) |
+| `--render-width` | `DRONESIM_RENDER_WIDTH` | `1920` | Default MuJoCo stream width in pixels (`320`–`2560`) |
+| `--render-height` | `DRONESIM_RENDER_HEIGHT` | `1080` | Default MuJoCo stream height in pixels (`180`–`1440`) |
+| `--jpeg-quality` | `DRONESIM_JPEG_QUALITY` | `88` | Default JPEG stream quality (`40`–`95`) |
+| `--max-rooms` | `DRONESIM_MAX_ROOMS` | `32` | Maximum concurrent active team rooms |
+| `--room-idle-ttl` | `DRONESIM_ROOM_IDLE_TTL_S` | `900` | Seconds before idle rooms with 0 viewers are closed |
+| `--ssl-cert`, `--ssl-key` | `DRONESIM_SSL_CERT`, `DRONESIM_SSL_KEY` | unset | Optional direct TLS certificate and key (PEM) |
+| `--public-url` | `DRONESIM_PUBLIC_URL` | unset | External URL displayed in startup logs |
+| `--no-rate-limit` | `DRONESIM_RATE_LIMIT=false` | `false` | Disable per-IP HTTP rate limiting |
+| `--log-level` | `DRONESIM_LOG_LEVEL` | `INFO` | Log verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
+| `--access-log` | `DRONESIM_ACCESS_LOG` | `false` | Enable aiohttp access logging |
 
-Participant code receives observations from the sensors installed on its drone and sends motor commands through a controlled API.
+### Reverse Proxy (Nginx / Caddy)
 
-The simulation must not expose privileged environment information such as hidden hoop coordinates, object positions or internal MuJoCo state.
+Forward HTTP and WebSocket upgrades (`Upgrade` / `Connection: upgrade`) to the backend port and start the server with `--trust-proxy`. The frontend also supports connecting to a remote server via the topbar/login server selector or `?server=https://sim.example.com`.
 
-All competition objectives must be discovered and solved through onboard perception.
+### Firebase Hosting PWA + Cloud / Docker Deployment
 
----
+DroneSim ships as an installable Progressive Web App (`manifest.json`, `sw.js`, icons, deep-link routing, and shareable `?join=CODE#team` links) that can be hosted on **Firebase Hosting** while connecting to any HTTPS/WSS MuJoCo backend:
 
-## Realistic Simulation
-
-The simulation uses MuJoCo to model drone dynamics and physical interactions.
-
-The planned physics system includes:
-
-- Multirotor thrust and torque.
-- Motor response characteristics.
-- Aerodynamic effects and drag.
-- Rotational dynamics.
-- Gravity and collisions.
-- Battery discharge and voltage sag.
-- Payload mass and centre of gravity.
-- Physical gripper interactions.
-- Sensor noise and latency.
-
-### Laboratory environment
-
-Challenges take place in realistic, procedurally populated robotics laboratories.
-
-Environments can contain:
-
-- Workbenches and tables.
-- Shelving and storage cabinets.
-- Computers and electronics.
-- 3D printers.
-- Laboratory equipment.
-- Boxes and miscellaneous objects.
-- Obstacles and clutter.
-
-Hoops and retrieval objects are distributed throughout the environment, creating varied perception and navigation challenges.
+- **One-command Local Backend + Tunnel + Firebase Hosting (recommended for GPU laptops):**
+  ```bash
+  ./launch.sh
+  ```
+  Starts the Full HD (`1920x1080`, up to `2560x1440` QHD via `--res 1440p`) MuJoCo backend, opens a Cloudflare HTTPS/WSS tunnel, updates Firebase Hosting (`https://dronesim-flight-lab.web.app`) to point to it, and stops both cleanly on `Ctrl+C`. Use `./launch.sh --local-only` to run offline without a tunnel.
+- **Firebase Hosting + Permanent Cloud Backend (Cloud Run / Render / Fly.io / VPS):**
+  ```bash
+  ./scripts/deploy_firebase.sh https://your-backend.example.com
+  ```
+- **Docker + Automatic HTTPS (Caddy):**
+  ```bash
+  DRONESIM_HOST_PASSWORD="strong-password" DRONESIM_DOMAIN="sim.example.com" docker compose up -d --build
+  ```
+- **Render / Fly.io:** One-click blueprints are included in `render.yaml` and `fly.toml` backed by `Dockerfile` (headless Mesa OSMesa/EGL).
 
 ---
 
-## Multiplayer Competition
+## Python Autonomy API
 
-The platform is designed to support collaborative teams and simultaneous development.
+Each drone runs its participant Python script in an isolated subprocess (`dronesim/autonomy/sandbox_worker.py`) with AST validation, restricted builtins, whitelisted libraries (`math`, `random`, `collections`, `numpy`, `cv2`, `scipy`, etc.), sanitized environment, memory/resource limits, and per-step timeouts. Scripts never receive ground-truth hoop or object positions.
 
-### Team laboratories
+Define `def step(drone):` or `class AutonomousDrone` with `def step(self, drone):`:
 
-Each team receives an isolated simulation environment where members can:
+```python
+def step(drone):
+    obs = drone.get_observation()
+    # Available onboard sensors (None if not mounted on this drone):
+    # obs.camera, obs.camera_secondary   -> uint8 RGB ndarray (H, W, 3)
+    # obs.lidar                          -> .angles, .ranges, .min_range_m, .max_range_m
+    # obs.imu                            -> .accel, .gyro
+    # obs.barometer                      -> .altitude_m, .pressure_pa
+    # obs.ultrasonic / obs.ultrasonics   -> .distance_m, .mount
+    # obs.gripper                        -> .opening_width_m, .object_grasped_sensor, .grip_force_n
+    # obs.battery                        -> .voltage_v, .current_a, .percentage, .depleted
+    cmds = drone.stabilize_motors(target_altitude=1.45, target_pitch=0.05)
+    drone.set_motor_commands(*cmds)
+    drone.set_gripper(1.0)  # 1.0 = open, 0.0 = close
+```
 
-- Configure drones collaboratively.
-- Share Python autonomy code.
-- Run simulations together.
-- Inspect sensor observations.
-- Debug autonomous behaviour.
-- Compare hardware configurations.
-
-Multiple participants can join the same team simulation session.
-
-### Multi-drone support
-
-Teams can experiment with either individual drones or multiple drones operating within the same environment.
-
-Each drone maintains its own hardware configuration, sensor observations and autonomy process.
-
-### Final competition environment
-
-A separate, larger laboratory environment will support final competition testing and demonstrations.
+Starter scripts live in `examples/` (`01_basic_stabilization.py` through `06_track_b_autonomous_retrieval.py`).
 
 ---
 
-## Host Dashboard
+## Running Tests
 
-A dedicated host interface is planned for competition administration.
+```bash
+python tests/run_all_tests.py
+```
 
-The host will be able to:
+Run an individual test module:
 
-- Create and configure competitions.
-- Manage teams and participants.
-- Configure challenge parameters.
-- Generate randomised environments.
-- Monitor team simulations.
-- Inspect drone configurations.
-- Observe sensor outputs and telemetry.
-- Start, pause and reset simulations.
-- Manage the final competition environment.
-- View live scores and results.
-
-The host interface will provide access to all team rooms while keeping participant environments and code isolated.
-
----
-
-## Scoring and Leaderboards
-
-Competition scoring will reward successful autonomous performance.
-
-**Track A metrics:**
-- Successfully completed hoops.
-- Navigation accuracy.
-- Flight stability.
-- Completion time.
-- Collision avoidance.
-- Energy efficiency.
-
-**Track B metrics:**
-- Objects discovered.
-- Successful pickups.
-- Successful deliveries.
-- Placement accuracy.
-- Completion time.
-- Energy efficiency.
-
-Penalties can be applied for crashes, collisions, failed pickups and dropped objects.
-
-The platform will support configurable scoring weights, team rankings and final competition results.
-
----
-
-## Technology Stack
-
-The intended technology stack includes:
-
-| Technology | Purpose |
-|---|---|
-| MuJoCo | Physics simulation and physical interactions |
-| Python | Autonomous control and robotics algorithms |
-| NumPy | Numerical computation |
-| OpenCV | Computer vision |
-| PyTorch | Machine learning and perception |
-| SciPy | Scientific computing and optimisation |
-| Frontend framework | User interface and simulation visualisation |
-| Backend services | Teams, sessions and competition management |
-| Multiplayer networking | Shared team simulation sessions |
-
-The final architecture and specific framework choices will be determined during implementation.
-
----
-
-## Development Roadmap
-
-The project is being developed incrementally.
-
-- [ ] **Phase 1:** Core quadcopter physics and flight dynamics.
-- [ ] **Phase 2:** Procedural laboratory and challenge environment generation.
-- [ ] **Phase 3:** Camera, LiDAR, IMU, barometer and ultrasonic simulation.
-- [ ] **Phase 4:** Python autonomy API and isolated code execution.
-- [ ] **Phase 5:** Autonomous hoop navigation.
-- [ ] **Phase 6:** Physical gripper and autonomous object retrieval.
-- [ ] **Phase 7:** Modular drone builder and component compatibility.
-- [ ] **Phase 8:** Electrical, wiring and physical validation.
-- [ ] **Phase 9:** Multiplayer teams and shared simulation rooms.
-- [ ] **Phase 10:** Host dashboard and competition management.
-- [ ] **Phase 11:** Scoring, leaderboards and final competition environment.
-- [ ] **Phase 12:** Performance optimisation, documentation and testing.
-
-*Development status will be updated as individual systems become functional.*
-
----
-
-## Competition Philosophy
-
-The goal is to create an environment where participants are genuinely engineering autonomous robotic systems.
-
-Success should depend on:
-
-1. Hardware engineering and component selection.
-2. Understanding drone dynamics and control.
-3. Sensor selection and perception.
-4. Autonomous navigation and planning.
-5. Software development and optimisation.
-6. Teamwork and experimentation.
-
-A more expensive drone should not automatically win. Good engineering, intelligent algorithms and effective use of available hardware should determine competition performance.
-
----
-
-## Project Status
-
-**Early development / Architecture and implementation.**
-
-This repository contains the development of the Drone Simulation Hack platform. Features described above represent the intended project scope and are not necessarily implemented yet.
-
-More documentation, installation instructions, API references and example autonomy programs will be added as development progresses.
-
----
-
-**Drone Simulation Hack — Build it. Program it. Fly it.**
+```bash
+PYTHONPATH=. MUJOCO_GL=egl python tests/test_phase7_8_9_multiplayer_host.py
+```

@@ -463,6 +463,8 @@ def main() -> None:
 
     _send_msg({"ok": True, "init_logs": stdout_cap.getvalue()[:500]})
 
+    cached_cam0: Any = None
+    cached_cam1: Any = None
     for line in sys.stdin:
         if not line:
             break
@@ -474,8 +476,18 @@ def main() -> None:
 
         step_id = msg.get("step_id", 0)
         obs_dict = msg["obs"]
-        cam0 = _decode_image(msg.get("cam0"))
-        cam1 = _decode_image(msg.get("cam1"))
+        raw_cam0 = msg.get("cam0")
+        raw_cam1 = msg.get("cam1")
+        if raw_cam0 == "same":
+            cam0 = cached_cam0.copy() if cached_cam0 is not None else None
+        else:
+            cached_cam0 = _decode_image(raw_cam0)
+            cam0 = cached_cam0.copy() if cached_cam0 is not None else None
+        if raw_cam1 == "same":
+            cam1 = cached_cam1.copy() if cached_cam1 is not None else None
+        else:
+            cached_cam1 = _decode_image(raw_cam1)
+            cam1 = cached_cam1.copy() if cached_cam1 is not None else None
         obs = Observation.from_wire(obs_dict, cam0, cam1)
         drone._set_observation(obs)
 

@@ -77,10 +77,10 @@ When `$PORT` is injected by a container/PaaS platform, `run_server.py` automatic
 | `--no-render` | `DRONESIM_ENABLE_RENDER=false` | `false` | Disable MuJoCo camera rendering |
 | `--cors-origins` | `DRONESIM_CORS_ORIGINS` | `*` | Comma-separated allowed CORS origins |
 | `--trust-proxy` | `DRONESIM_TRUST_PROXY` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` behind a reverse proxy |
-| `--fps` | `DRONESIM_FPS` | `20` | Maximum WebSocket stream FPS (`2`–`30`) |
+| `--fps` | `DRONESIM_FPS` | `30` | Maximum WebSocket stream FPS (`2`–`60`) |
 | `--render-width` | `DRONESIM_RENDER_WIDTH` | `1920` | Default MuJoCo stream width in pixels (`320`–`2560`) |
 | `--render-height` | `DRONESIM_RENDER_HEIGHT` | `1080` | Default MuJoCo stream height in pixels (`180`–`1440`) |
-| `--jpeg-quality` | `DRONESIM_JPEG_QUALITY` | `90` | Default JPEG stream quality (`40`–`95`) |
+| `--jpeg-quality` | `DRONESIM_JPEG_QUALITY` | `88` | Default JPEG stream quality (`40`–`95`) |
 | `--max-rooms` | `DRONESIM_MAX_ROOMS` | `32` | Maximum concurrent active team rooms |
 | `--room-idle-ttl` | `DRONESIM_ROOM_IDLE_TTL_S` | `900` | Seconds before idle rooms with 0 viewers are closed |
 | `--ssl-cert`, `--ssl-key` | `DRONESIM_SSL_CERT`, `DRONESIM_SSL_KEY` | unset | Optional direct TLS certificate and key (PEM) |

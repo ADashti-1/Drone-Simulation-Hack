@@ -170,7 +170,7 @@ def assemble_world(
       <option timestep="{timestep:.5f}" gravity="0 0 -9.81" integrator="RK4" iterations="40"/>
       <visual>
         <global offwidth="2560" offheight="1440"/>
-        <quality shadowsize="4096" offsamples="4"/>
+        <quality shadowsize="2048" offsamples="4"/>
         <headlight ambient="0.42 0.44 0.48" diffuse="0.58 0.59 0.62" specular="0.18 0.18 0.18"/>
         <rgba haze="0.06 0.07 0.09 1"/>
       </visual>

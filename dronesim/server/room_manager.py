@@ -15,7 +15,7 @@ from aiohttp import web
 
 from ..competition.database import HackathonDatabase
 from ..competition.settings import CompetitionSettings
-from ..engine.session import SimulationSession
+from ..engine.session import SimulationSession, encode_rgb_jpeg_b64
 from .config import MAX_RENDER_HEIGHT, MAX_RENDER_WIDTH
 from ..hardware.config import (
     DroneConfig,
@@ -56,8 +56,8 @@ class ConnectedClient:
         role: str,
         view_mode: str = "third_person",
         focus_drone_id: Optional[str] = None,
-        stream_fps: float = 20.0,
-        jpeg_quality: int = 90,
+        stream_fps: float = 30.0,
+        jpeg_quality: int = 88,
         render_width: int = 1920,
         render_height: int = 1080,
     ) -> None:
@@ -71,7 +71,7 @@ class ConnectedClient:
         self.orbit_azimuth: float = 135.0
         self.orbit_elevation: float = -24.0
         self.orbit_distance: float = 4.2
-        self.stream_fps: float = max(1.0, min(30.0, float(stream_fps)))
+        self.stream_fps: float = max(1.0, min(60.0, float(stream_fps)))
         self.jpeg_quality: int = max(40, min(95, int(jpeg_quality)))
         self.render_width: int = max(320, min(MAX_RENDER_WIDTH, int(render_width))) & ~1
         self.render_height: int = max(180, min(MAX_RENDER_HEIGHT, int(render_height))) & ~1
@@ -161,6 +161,9 @@ class ManagedRoom:
         self.last_active_ts: float = time.time()
         self.dirty: bool = True
         self.seq: int = 0
+        self._last_step_mono: Optional[float] = None
+        self._sim_accum_s: float = 0.0
+        self._encode_task: Optional[asyncio.Task] = None
 
     def mark_dirty(self) -> None:
         self.dirty = True
@@ -187,16 +190,16 @@ class RoomManager:
         self,
         db: HackathonDatabase,
         enable_camera_render: bool = True,
-        stream_fps: float = 20.0,
+        stream_fps: float = 30.0,
         render_width: int = 1920,
         render_height: int = 1080,
-        jpeg_quality: int = 90,
+        jpeg_quality: int = 88,
         max_rooms: int = 32,
         room_idle_ttl_s: float = 900.0,
     ) -> None:
         self.db = db
         self.enable_camera_render = enable_camera_render
-        self.stream_fps = max(2.0, min(30.0, float(stream_fps)))
+        self.stream_fps = max(2.0, min(60.0, float(stream_fps)))
         self.render_width = max(320, min(MAX_RENDER_WIDTH, int(render_width))) & ~1
         self.render_height = max(180, min(MAX_RENDER_HEIGHT, int(render_height))) & ~1
         self.jpeg_quality = max(40, min(95, int(jpeg_quality)))
@@ -216,12 +219,20 @@ class RoomManager:
         self._room_broadcast_locks: Dict[str, asyncio.Lock] = {}
         # Dedicated single-thread executor preserves OpenGL context affinity without blocking aiohttp
         self._gl_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dronesim-gl")
+        # Multi-threaded CPU pool for GIL-free libjpeg-turbo/OpenCV encoding off the GL thread
+        self._encode_executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="dronesim-enc")
 
     async def run_in_gl(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         """Run MuJoCo physics / OpenGL operations on the dedicated worker thread."""
         loop = asyncio.get_running_loop()
         call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
         return await loop.run_in_executor(self._gl_executor, call)
+
+    async def run_in_encoder(self, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+        """Run CPU JPEG encoding off the GL thread so GPU rendering and physics never stall."""
+        loop = asyncio.get_running_loop()
+        call = functools.partial(fn, *args, **kwargs) if kwargs else functools.partial(fn, *args)
+        return await loop.run_in_executor(self._encode_executor, call)
 
     def start_background_loop(self) -> None:
         if not self._running:
@@ -243,6 +254,13 @@ class RoomManager:
             all_rooms.append(self.final_arena)
 
         for room in all_rooms:
+            if room._encode_task is not None and not room._encode_task.done():
+                room._encode_task.cancel()
+                try:
+                    await room._encode_task
+                except (asyncio.CancelledError, Exception):
+                    pass
+                room._encode_task = None
             for client in list(room.clients):
                 await client.close(code=1001, message=b"Server shutting down")
             room.clients.clear()
@@ -256,6 +274,7 @@ class RoomManager:
             self.final_arena = None
 
         self._room_broadcast_locks.clear()
+        self._encode_executor.shutdown(wait=True)
         self._gl_executor.shutdown(wait=True)
 
     def default_code_for_track(self, track: Optional[str] = None) -> str:
@@ -474,6 +493,7 @@ class RoomManager:
     def record_room_result_if_needed(self, room: ManagedRoom, actor_user: Optional[Dict[str, Any]] = None) -> None:
         if room.result_recorded or room.session.scorer is None or room.session.sim_time < 0.2:
             return
+        room.session.scorer.ensure_synced()
         st = room.session.scorer.state
         score_dict = st.to_dict()
         per_team = score_dict.get("per_team") if isinstance(score_dict, dict) else None
@@ -600,22 +620,52 @@ class RoomManager:
             logger.exception("Camera render failed for view '%s' (returning null frame)", view_mode)
             return None
 
+    def render_rgb_for_client_sync(
+        self,
+        session: SimulationSession,
+        view_mode: str,
+        focus_drone_id: Optional[str],
+        azimuth: float,
+        elevation: float,
+        distance: float,
+        width: int = 1920,
+        height: int = 1080,
+    ) -> Any:
+        """Render raw RGB frame on the GL thread without blocking it on CPU JPEG encoding."""
+        if not self.enable_camera_render or view_mode == "lidar":
+            return None
+        try:
+            return session.render_view_rgb(
+                view_mode,
+                width=width,
+                height=height,
+                focus_drone_id=focus_drone_id,
+                azimuth=azimuth,
+                elevation=elevation,
+                distance=distance,
+            )
+        except Exception:
+            logger.exception("Camera render failed for view '%s' (returning null frame)", view_mode)
+            return None
+
     async def build_initial_frame(self, room: ManagedRoom, client: ConnectedClient) -> Dict[str, Any]:
         """Render and build the immediate first sim_frame for a newly subscribed client."""
         focus = client.focus_drone_id or room.session.focus_drone_id
-        frame_b64 = await self.run_in_gl(
-            self.render_for_client_sync,
+        rgb = await self.run_in_gl(
+            self.render_rgb_for_client_sync,
             room.session,
             client.view_mode,
             focus,
             client.orbit_azimuth,
             client.orbit_elevation,
             client.orbit_distance,
-            client.jpeg_quality,
             client.render_width,
             client.render_height,
         )
-        tel = await self.run_in_gl(room.session.get_telemetry, client.role == "host")
+        frame_b64, tel = await asyncio.gather(
+            self.run_in_encoder(encode_rgb_jpeg_b64, rgb, client.jpeg_quality),
+            self.run_in_gl(room.session.get_telemetry, client.role == "host"),
+        )
         client.dirty = False
         client.last_sent_ts = time.monotonic()
         viewers = sorted(set(room.viewer_names()) | {client.username})
@@ -681,9 +731,24 @@ class RoomManager:
                         continue
                     is_running = room.session.status == "running"
                     if is_running:
-                        await self.run_in_gl(room.session.step_physics, 12)
-                        room.last_active_ts = time.time()
-                        room.dirty = True
+                        dt_sim = float(room.session.settings.timestep_s)
+                        if room._last_step_mono is None:
+                            room._last_step_mono = now_mono
+                            substeps = max(4, min(16, int(round(tick_period / dt_sim))))
+                        else:
+                            wall_dt = min(0.06, max(0.0, now_mono - room._last_step_mono))
+                            room._last_step_mono = now_mono
+                            room._sim_accum_s += wall_dt
+                            substeps = int(room._sim_accum_s / dt_sim)
+                            if substeps > 12:
+                                substeps = 12
+                                room._sim_accum_s = 0.0
+                            else:
+                                room._sim_accum_s = max(0.0, room._sim_accum_s - substeps * dt_sim)
+                        if substeps > 0:
+                            await self.run_in_gl(room.session.step_physics, substeps)
+                            room.last_active_ts = time.time()
+                            room.dirty = True
                         if room.session.status == "completed":
                             self.record_room_result_if_needed(room)
                             room.broadcast_event(
@@ -691,6 +756,9 @@ class RoomManager:
                                 {"status": "completed", "sim_time": round(room.session.sim_time, 2)},
                             )
                         is_running = room.session.status == "running"
+                    else:
+                        room._last_step_mono = None
+                        room._sim_accum_s = 0.0
 
                     if room.clients:
                         lock = self._get_broadcast_lock(room.room_id)
@@ -706,9 +774,12 @@ class RoomManager:
                                     if not is_running or client.dirty or (now_mono - client.last_sent_ts) >= (1.0 / client.stream_fps) - 0.005:
                                         due.append(client)
                             if due:
-                                await self._broadcast_room(room, due, now_mono)
-                                if not is_running and self.get_room_by_id(room.room_id) is room:
-                                    room.dirty = False
+                                # Pipeline JPEG encoding on _encode_executor during live streaming so GPU & physics never stall
+                                enc_busy = room._encode_task is not None and not room._encode_task.done()
+                                if not is_running or not enc_busy:
+                                    await self._broadcast_room(room, due, now_mono, wait_encode=not is_running)
+                                    if not is_running and self.get_room_by_id(room.room_id) is room:
+                                        room.dirty = False
                             elif not is_running:
                                 room.dirty = False
                     else:
@@ -732,13 +803,14 @@ class RoomManager:
                     logger.exception("Error during idle room/session cleanup")
 
             elapsed = time.perf_counter() - t0
-            await asyncio.sleep(max(0.012, tick_period - elapsed))
+            await asyncio.sleep(max(0.001, tick_period - elapsed))
 
     async def _broadcast_room(
         self,
         room: ManagedRoom,
         due_clients: List[ConnectedClient],
         now_mono: float,
+        wait_encode: bool = True,
     ) -> bool:
         if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
             return False
@@ -786,23 +858,23 @@ class RoomManager:
             if key not in render_keys and client.view_mode != "lidar":
                 render_keys[key] = snap
 
-        rendered: Dict[Tuple[Any, ...], Optional[str]] = {}
+        rgb_frames: Dict[Tuple[Any, ...], Tuple[Any, int]] = {}
         if self.enable_camera_render and render_keys:
             for key, (vm, focus, az, el, dist, qual, rw, rh) in render_keys.items():
                 if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
                     return False
-                rendered[key] = await self.run_in_gl(
-                    self.render_for_client_sync,
+                rgb = await self.run_in_gl(
+                    self.render_rgb_for_client_sync,
                     room.session,
                     vm,
                     focus,
                     az,
                     el,
                     dist,
-                    qual,
                     rw,
                     rh,
                 )
+                rgb_frames[key] = (rgb, qual)
 
         if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
             return False
@@ -820,29 +892,10 @@ class RoomManager:
             return False
 
         room.seq += 1
+        seq = room.seq
         viewers = room.viewer_names()
-        sent_any = False
 
         for client in live_clients:
-            if client._closed or client.ws.closed or client not in room.clients:
-                room.clients.discard(client)
-                continue
-            vm, focus, az, el, dist, qual, rw, rh = client_snapshots[client]
-            key = client_keys[client]
-            payload = {
-                "type": "sim_frame",
-                "room_id": room.room_id,
-                "is_final_arena": room.is_final_arena,
-                "view_mode": vm,
-                "focus_drone_id": focus,
-                "render_width": rw,
-                "render_height": rh,
-                "frame_b64": rendered.get(key),
-                "telemetry": tel_host if client.role == "host" else tel_part,
-                "viewers": viewers,
-                "seq": room.seq,
-            }
-            client.enqueue_frame(payload)
             current_snap = (
                 client.view_mode,
                 client.focus_drone_id or room.session.focus_drone_id,
@@ -856,6 +909,51 @@ class RoomManager:
             if current_snap == client_snapshots[client]:
                 client.dirty = False
             client.last_sent_ts = now_mono
-            sent_any = True
 
-        return sent_any
+        async def _encode_and_dispatch() -> bool:
+            rendered: Dict[Tuple[Any, ...], Optional[str]] = {}
+            enc_keys = list(rgb_frames.keys())
+            if enc_keys:
+                encoded = await asyncio.gather(
+                    *(self.run_in_encoder(encode_rgb_jpeg_b64, rgb_frames[k][0], rgb_frames[k][1]) for k in enc_keys)
+                )
+                for idx, k in enumerate(enc_keys):
+                    rendered[k] = encoded[idx]
+
+            if self.get_room_by_id(room.room_id) is not room or getattr(room.session, "_closed", False):
+                return False
+
+            sent_any = False
+            for client in live_clients:
+                if client._closed or client.ws.closed or client not in room.clients:
+                    room.clients.discard(client)
+                    continue
+                vm, focus, az, el, dist, qual, rw, rh = client_snapshots[client]
+                key = client_keys[client]
+                payload = {
+                    "type": "sim_frame",
+                    "room_id": room.room_id,
+                    "is_final_arena": room.is_final_arena,
+                    "view_mode": vm,
+                    "focus_drone_id": focus,
+                    "render_width": rw,
+                    "render_height": rh,
+                    "frame_b64": rendered.get(key),
+                    "telemetry": tel_host if client.role == "host" else tel_part,
+                    "viewers": viewers,
+                    "seq": seq,
+                }
+                client.enqueue_frame(payload)
+                sent_any = True
+            return sent_any
+
+        if wait_encode:
+            if room._encode_task is not None and not room._encode_task.done():
+                try:
+                    await room._encode_task
+                except Exception:
+                    pass
+            return await _encode_and_dispatch()
+
+        room._encode_task = asyncio.create_task(_encode_and_dispatch())
+        return True

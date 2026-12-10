@@ -922,7 +922,7 @@ def create_app(
                         cur = _live_room()
                         try:
                             if "fps" in data and data["fps"] is not None:
-                                client.stream_fps = min(rm.stream_fps, _finite_float(data["fps"], "fps", 1.0, 30.0))
+                                client.stream_fps = min(rm.stream_fps, _finite_float(data["fps"], "fps", 1.0, 60.0))
                             if "quality" in data and data["quality"] is not None:
                                 client.jpeg_quality = _int_range(data["quality"], "quality", 40, 95)
                             if "width" in data and data["width"] is not None:

@@ -150,6 +150,7 @@ class DroneSensorSuite:
         if self.lidar_spec is not None:
             n_rays = int(self.lidar_params.get("num_rays", 180))
             self.lidar_angles = np.linspace(0.0, 2.0 * math.pi, n_rays, endpoint=False)
+            self._lidar_angles_list = self.lidar_angles.tolist()
             self._lidar_local_dirs = np.column_stack(
                 [np.cos(self.lidar_angles), np.sin(self.lidar_angles), np.zeros(n_rays)]
             )
@@ -157,6 +158,7 @@ class DroneSensorSuite:
             self._lidar_dists = np.zeros(n_rays, dtype=np.float64)
         else:
             self.lidar_angles = np.zeros(0)
+            self._lidar_angles_list = []
             self._lidar_local_dirs = np.zeros((0, 3))
             self._lidar_gids = np.zeros(0, dtype=np.int32)
             self._lidar_dists = np.zeros(0, dtype=np.float64)
@@ -298,7 +300,7 @@ class DroneSensorSuite:
             self.lidar_q.push(
                 sim_time,
                 {
-                    "angles_rad": self.lidar_angles.tolist(),
+                    "angles_rad": self._lidar_angles_list,
                     "ranges_m": np.round(ranges, 4).tolist(),
                     "min_range_m": min_r,
                     "max_range_m": max_r,
@@ -362,6 +364,8 @@ class DroneSensorSuite:
                     h_px = int(params.get("height", 120))
                     if shared_renderer is not None:
                         shared_renderer.update_scene(d, camera=cam_name, scene_option=self._cam_scene_option)
+                        shared_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
+                        shared_renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
                         raw_frame = shared_renderer.render()
                         frame = self._crop_and_resize(raw_frame, w, h_px)
                     else:
@@ -370,6 +374,8 @@ class DroneSensorSuite:
                             renderer = mujoco.Renderer(m, height=h_px, width=w)
                             self._cam_renderers[idx] = renderer
                         renderer.update_scene(d, camera=cam_name, scene_option=self._cam_scene_option)
+                        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = 0
+                        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_REFLECTION] = 0
                         frame = renderer.render().copy()  # uint8 (H, W, 3)
 
                     # Exposure adjustment
@@ -393,7 +399,7 @@ class DroneSensorSuite:
                     noise_std = float(params.get("noise_std", 3.5))
                     if noise_std > 0.1:
                         noise = self.rng.normal(0.0, noise_std, size=frame.shape).astype(np.float32)
-                        frame = np.clip(frame.astype(np.float32) + noise, 0, 255).astype(np.uint8)
+                        frame = np.clip(frame.astype(np.float32) + noise, 0.0, 255.0).astype(np.uint8)
 
                     self._latest_cam_rgb[idx] = frame
                     self.cam_qs[idx].push(sim_time, frame)

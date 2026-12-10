@@ -68,10 +68,10 @@ class ServerConfig:
     enable_camera_render: bool = True
     cors_origins: Tuple[str, ...] = ("*",)
     trust_proxy: bool = False
-    stream_fps: float = 20.0
+    stream_fps: float = 30.0
     render_width: int = 1920
     render_height: int = 1080
-    jpeg_quality: int = 90
+    jpeg_quality: int = 88
     max_rooms: int = 32
     room_idle_ttl_s: float = 900.0
     max_code_bytes: int = 262144
@@ -83,7 +83,7 @@ class ServerConfig:
     access_log: bool = False
 
     def __post_init__(self) -> None:
-        self.stream_fps = max(2.0, min(30.0, float(self.stream_fps)))
+        self.stream_fps = max(2.0, min(60.0, float(self.stream_fps)))
         self.render_width = max(320, min(MAX_RENDER_WIDTH, int(self.render_width))) & ~1
         self.render_height = max(180, min(MAX_RENDER_HEIGHT, int(self.render_height))) & ~1
         self.jpeg_quality = max(40, min(95, int(self.jpeg_quality)))
@@ -119,10 +119,10 @@ class ServerConfig:
         parser.add_argument("--no-render", action="store_true", default=not _env_bool("DRONESIM_ENABLE_RENDER", True), help="Disable MuJoCo camera rendering")
         parser.add_argument("--cors-origins", default=default_cors, help="Comma-separated CORS origins (default: *)")
         parser.add_argument("--trust-proxy", action="store_true", default=_env_bool("DRONESIM_TRUST_PROXY", False), help="Trust X-Forwarded-For / X-Forwarded-Proto headers from reverse proxy")
-        parser.add_argument("--fps", type=float, default=_env_float("DRONESIM_FPS", 20.0), help="Maximum simulation broadcast FPS (default: 20)")
+        parser.add_argument("--fps", type=float, default=_env_float("DRONESIM_FPS", 30.0), help="Maximum simulation broadcast FPS (default: 30)")
         parser.add_argument("--render-width", type=int, default=_env_int("DRONESIM_RENDER_WIDTH", 1920), help="Default stream render width in pixels (default: 1920)")
         parser.add_argument("--render-height", type=int, default=_env_int("DRONESIM_RENDER_HEIGHT", 1080), help="Default stream render height in pixels (default: 1080)")
-        parser.add_argument("--jpeg-quality", type=int, default=_env_int("DRONESIM_JPEG_QUALITY", 90), help="Default JPEG stream quality 40-95 (default: 90)")
+        parser.add_argument("--jpeg-quality", type=int, default=_env_int("DRONESIM_JPEG_QUALITY", 88), help="Default JPEG stream quality 40-95 (default: 88)")
         parser.add_argument("--max-rooms", type=int, default=_env_int("DRONESIM_MAX_ROOMS", 32), help="Maximum concurrent team simulation rooms")
         parser.add_argument("--room-idle-ttl", type=float, default=_env_float("DRONESIM_ROOM_IDLE_TTL_S", 900.0), help="Idle room eviction timeout in seconds")
         parser.add_argument("--no-rate-limit", action="store_true", default=not _env_bool("DRONESIM_RATE_LIMIT", True), help="Disable HTTP rate limiting")

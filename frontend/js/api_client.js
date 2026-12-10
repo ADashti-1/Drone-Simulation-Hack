@@ -5,10 +5,10 @@ window.ApiClient = (function () {
   const STORAGE_STREAM_KEY = "dronesim_stream_preset_v2";
 
   const STREAM_PRESETS = {
-    "540p": { id: "540p", label: "540p", width: 960, height: 540, quality: 82, fps: 20 },
-    "720p": { id: "720p", label: "720p HD", width: 1280, height: 720, quality: 86, fps: 20 },
-    "1080p": { id: "1080p", label: "1080p FHD", width: 1920, height: 1080, quality: 90, fps: 20 },
-    "1440p": { id: "1440p", label: "1440p QHD", width: 2560, height: 1440, quality: 90, fps: 18 },
+    "540p": { id: "540p", label: "540p", width: 960, height: 540, quality: 82, fps: 30 },
+    "720p": { id: "720p", label: "720p HD", width: 1280, height: 720, quality: 86, fps: 30 },
+    "1080p": { id: "1080p", label: "1080p FHD", width: 1920, height: 1080, quality: 88, fps: 30 },
+    "1440p": { id: "1440p", label: "1440p QHD", width: 2560, height: 1440, quality: 88, fps: 24 },
   };
 
   function loadInitialStreamPreset() {

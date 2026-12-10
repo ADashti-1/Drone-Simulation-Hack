@@ -158,6 +158,13 @@ class CompetitionScorer:
         self._completed_hoops_by_team: Dict[str, Set[int]] = {}
         self._missed_hoops_by_team: Dict[str, Set[int]] = {}
         self._hoop_prev_signed: Dict[Tuple[str, int], float] = {}
+        self._hoop_centers: Dict[int, np.ndarray] = {
+            h.index: np.array(h.center, dtype=np.float64) for h in world.hoops
+        }
+        self._hoop_normals: Dict[int, np.ndarray] = {
+            h.index: np.array(h.normal, dtype=np.float64) for h in world.hoops
+        }
+        self._breakdowns_dirty: bool = True
 
         # Track B state
         self._discovered_by_team: Dict[str, Set[str]] = {}
@@ -234,6 +241,11 @@ class CompetitionScorer:
             ts.rank_metric = self._compute_team_rank_metric(ts)
         self.state.per_drone = {did: ds.to_dict() for did, ds in self._drone_scores.items()}
         self.state.per_team = {tid: ts.to_dict() for tid, ts in self._team_scores.items()}
+        self._breakdowns_dirty = False
+
+    def ensure_synced(self) -> None:
+        if self._breakdowns_dirty:
+            self._sync_breakdowns()
 
     def update(
         self,
@@ -360,7 +372,7 @@ class CompetitionScorer:
         if self.world.track != "track_a":
             self._verify_track_b_deliveries(sim_time)
 
-        self._sync_breakdowns()
+        self._breakdowns_dirty = True
 
     def _verify_track_a(self, sim_time: float, drone_id: str, team_key: str, pos: np.ndarray) -> None:
         w = self.settings.track_a_weights
@@ -372,8 +384,8 @@ class CompetitionScorer:
         for hoop in self.world.hoops:
             if hoop.index in completed_team:
                 continue
-            center = np.array(hoop.center, dtype=np.float64)
-            normal = np.array(hoop.normal, dtype=np.float64)
+            center = self._hoop_centers[hoop.index]
+            normal = self._hoop_normals[hoop.index]
             rel = pos - center
             signed_dist = float(np.dot(rel, normal))
 

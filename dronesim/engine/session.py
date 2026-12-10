@@ -13,6 +13,11 @@ import cv2
 import mujoco
 import numpy as np
 
+try:
+    import simplejpeg as _simplejpeg
+except ImportError:
+    _simplejpeg = None
+
 from ..autonomy.runner import AutonomyProcessRunner, step_runners_parallel
 from ..competition.scoring import CompetitionScorer
 from ..competition.settings import CompetitionSettings
@@ -26,11 +31,26 @@ from ..sensors.sensor_suite import DroneSensorSuite
 
 MAX_RENDER_WIDTH = 2560
 MAX_RENDER_HEIGHT = 1440
-_JPEG_CHROMA_444: Tuple[int, ...] = (
-    (int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR), int(cv2.IMWRITE_JPEG_SAMPLING_FACTOR_444))
-    if hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR") and hasattr(cv2, "IMWRITE_JPEG_SAMPLING_FACTOR_444")
-    else ()
-)
+
+
+def encode_rgb_jpeg_b64(rgb: Optional[np.ndarray], jpeg_quality: int = 88) -> Optional[str]:
+    """Encode an RGB uint8 image directly to base64 JPEG (uses libjpeg-turbo SIMD when installed)."""
+    if rgb is None:
+        return None
+    quality = max(30, min(95, int(jpeg_quality)))
+    if _simplejpeg is not None:
+        arr = np.ascontiguousarray(rgb, dtype=np.uint8)
+        raw = _simplejpeg.encode_jpeg(
+            arr,
+            quality=quality,
+            colorspace="RGB",
+            colorsubsampling="422",
+            fastdct=True,
+        )
+        return base64.b64encode(raw).decode("ascii")
+    bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+    ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality])
+    return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
 
 
 class SimulationSession:
@@ -197,7 +217,7 @@ class SimulationSession:
             self.runners.clear()
 
             if run_autonomy and self.world is not None:
-                started: Dict[str, AutonomyProcessRunner] = {}
+                pending_runners: List[Tuple[str, AutonomyProcessRunner]] = []
                 for idx, dcfg in enumerate(self.drone_configs):
                     did = dcfg.drone_id
                     code = self.drone_scripts.get(did) or self.drone_scripts.get("default") or ""
@@ -224,16 +244,34 @@ class SimulationSession:
                         permitted_libraries=self.settings.permitted_libraries,
                         step_timeout_s=0.60,
                     )
-                    if not runner.start():
-                        msg = f"Autonomy startup error ({did}): {runner.last_error}"
-                        # Clean up any already-started workers so zero subprocesses leak
-                        for prev in started.values():
-                            prev.stop()
-                        self.runners = {did: runner}  # preserve failed runner diagnostics for telemetry
-                        self.error_message = msg
-                        self.status = "error"
-                        self._audit("autonomy_error", msg)
-                        return False, msg
+                    pending_runners.append((did, runner))
+
+                # Boot all drone autonomy subprocesses in parallel so multi-drone Start stays fast
+                started: Dict[str, AutonomyProcessRunner] = {}
+                if len(pending_runners) > 1:
+                    from concurrent.futures import ThreadPoolExecutor
+
+                    with ThreadPoolExecutor(max_workers=len(pending_runners), thread_name_prefix="dronesim-boot") as pool:
+                        futs = [(did, runner, pool.submit(runner.start)) for did, runner in pending_runners]
+                        results = [(did, runner, fut.result()) for did, runner, fut in futs]
+                else:
+                    results = [(did, runner, runner.start()) for did, runner in pending_runners]
+
+                failed_entry = next(((did, runner) for did, runner, ok in results if not ok), None)
+                if failed_entry is not None:
+                    f_did, f_runner = failed_entry
+                    msg = f"Autonomy startup error ({f_did}): {f_runner.last_error}"
+                    # Clean up all started workers so zero subprocesses leak
+                    for did, runner, ok in results:
+                        if ok:
+                            runner.stop()
+                    self.runners = {f_did: f_runner}  # preserve failed runner diagnostics for telemetry
+                    self.error_message = msg
+                    self.status = "error"
+                    self._audit("autonomy_error", msg)
+                    return False, msg
+
+                for did, runner, _ok in results:
                     started[did] = runner
                 self.runners = started
 
@@ -299,6 +337,18 @@ class SimulationSession:
                 return
             m, d = self.world.model, self.world.data
             dt = float(m.opt.timestep)
+
+            # Lazily initialize dedicated 4:3 onboard camera renderer sized to the largest installed camera
+            shared_cam_r = None
+            if self.enable_camera_render:
+                if self._cam_renderer is None:
+                    cam_w, cam_h = 160, 120
+                    for suite in self.sensors.values():
+                        for _, _, params in suite.installed_cameras:
+                            cam_w = max(cam_w, int(params.get("width", 160)))
+                            cam_h = max(cam_h, int(params.get("height", 120)))
+                    self._cam_renderer = mujoco.Renderer(m, height=cam_h, width=cam_w)
+                shared_cam_r = self._cam_renderer
 
             for _ in range(num_substeps):
                 if self.status != "running":
@@ -376,12 +426,7 @@ class SimulationSession:
                 self.sim_time += dt
                 self.step_count += 1
 
-                # Update sensors using a dedicated 4:3 onboard camera renderer (zero aspect squish)
-                shared_cam_r = None
-                if self.enable_camera_render:
-                    if self._cam_renderer is None:
-                        self._cam_renderer = mujoco.Renderer(m, height=180, width=240)
-                    shared_cam_r = self._cam_renderer
+                # Update sensors using the dedicated 4:3 onboard camera renderer (zero aspect squish)
                 for suite in self.sensors.values():
                     suite.update(self.sim_time, dt, shared_renderer=shared_cam_r)
 
@@ -409,6 +454,8 @@ class SimulationSession:
                         r.stop()
                     self.runners.clear()
                     break
+
+            self.scorer.ensure_synced()
 
     def seek_replay(self, frame_index: int) -> bool:
         with self._lock:
@@ -464,7 +511,7 @@ class SimulationSession:
             self._main_renderers[key] = rend
         return rend, rw, rh
 
-    def render_view_jpeg_b64(
+    def render_view_rgb(
         self,
         view_mode: str = "third_person",
         width: int = 1920,
@@ -473,17 +520,8 @@ class SimulationSession:
         azimuth: Optional[float] = None,
         elevation: Optional[float] = None,
         distance: Optional[float] = None,
-        jpeg_quality: int = 90,
-    ) -> Optional[str]:
-        """Render requested view mode at native resolution as base64 JPEG without mutating shared camera state.
-
-        Supported view modes:
-          - 'third_person': free orbit spectator camera
-          - 'drone_fpv': crisp HD feed from the drone's primary onboard camera
-          - 'drone_fpv_secondary': crisp HD feed from the drone's secondary onboard camera
-          - 'drone_fpv_sensor': raw noisy/distorted onboard CV sensor frame (exact pixels seen by autonomy)
-          - 'top_down': overhead arena camera
-        """
+    ) -> Optional[np.ndarray]:
+        """Render requested view mode on the GL thread and return an RGB uint8 ndarray copy."""
         with self._lock:
             if self._closed or self.world is None:
                 return None
@@ -493,7 +531,6 @@ class SimulationSession:
                 if (focus_drone_id and focus_drone_id in self.world.drones)
                 else self.focus_drone_id
             )
-            quality = max(30, min(95, int(jpeg_quality)))
             req_w = max(320, min(MAX_RENDER_WIDTH, int(width)))
             req_h = max(180, min(MAX_RENDER_HEIGHT, int(height)))
 
@@ -502,7 +539,6 @@ class SimulationSession:
                 if suite is not None:
                     frame = suite.get_latest_camera_frame(0)
                     if frame is not None:
-                        # Letterbox the 4:3 noisy CV feed into the target viewport without stretching
                         src_h, src_w = frame.shape[:2]
                         scale = min(req_w / float(src_w), req_h / float(src_h))
                         out_w = max(1, int(round(src_w * scale)))
@@ -512,11 +548,7 @@ class SimulationSession:
                         y0 = (req_h - out_h) // 2
                         x0 = (req_w - out_w) // 2
                         canvas[y0 : y0 + out_h, x0 : x0 + out_w] = scaled
-                        bgr = cv2.cvtColor(canvas, cv2.COLOR_RGB2BGR)
-                        ok, enc = cv2.imencode(
-                            ".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), max(quality, 86), *_JPEG_CHROMA_444]
-                        )
-                        return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
+                        return canvas
 
             renderer, rw, rh = self._get_main_renderer(req_w, req_h)
 
@@ -550,10 +582,31 @@ class SimulationSession:
 
             rgb = renderer.render()
             if rgb.shape[1] != req_w or rgb.shape[0] != req_h:
-                rgb = cv2.resize(rgb, (req_w, req_h), interpolation=cv2.INTER_AREA)
-            bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
-            ok, enc = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), quality, *_JPEG_CHROMA_444])
-            return base64.b64encode(enc.tobytes()).decode("ascii") if ok else None
+                return cv2.resize(rgb, (req_w, req_h), interpolation=cv2.INTER_AREA)
+            return rgb.copy()
+
+    def render_view_jpeg_b64(
+        self,
+        view_mode: str = "third_person",
+        width: int = 1920,
+        height: int = 1080,
+        focus_drone_id: Optional[str] = None,
+        azimuth: Optional[float] = None,
+        elevation: Optional[float] = None,
+        distance: Optional[float] = None,
+        jpeg_quality: int = 88,
+    ) -> Optional[str]:
+        """Render requested view mode at native resolution as base64 JPEG without mutating shared camera state."""
+        rgb = self.render_view_rgb(
+            view_mode=view_mode,
+            width=width,
+            height=height,
+            focus_drone_id=focus_drone_id,
+            azimuth=azimuth,
+            elevation=elevation,
+            distance=distance,
+        )
+        return encode_rgb_jpeg_b64(rgb, jpeg_quality=jpeg_quality)
 
     def get_telemetry(self, include_privileged_host_info: bool = False) -> Dict[str, Any]:
         """Build telemetry snapshot for UI clients.
@@ -561,6 +614,8 @@ class SimulationSession:
         Only host-privileged inspection receives ground-truth target locations.
         """
         with self._lock:
+            if self.scorer is not None:
+                self.scorer.ensure_synced()
             drones_info: Dict[str, Any] = {}
             for dcfg in self.drone_configs:
                 did = dcfg.drone_id

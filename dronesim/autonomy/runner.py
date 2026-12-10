@@ -90,11 +90,14 @@ class AutonomyProcessRunner:
         self.max_memory_mb = int(max_memory_mb)
 
         self._proc: Optional[subprocess.Popen] = None
+        self._psutil_proc: Optional[psutil.Process] = None
         self._resp_q: queue.Queue = queue.Queue()
         self._reader_thread: Optional[threading.Thread] = None
         self._stderr_thread: Optional[threading.Thread] = None
         self._alive = False
         self._next_step_id = 0
+        self._last_cam0_ref: Optional[np.ndarray] = None
+        self._last_cam1_ref: Optional[np.ndarray] = None
         self.status: str = "idle"  # idle, running, error, timeout, stopped
         self.last_error: Optional[str] = None
         self.last_error_line: Optional[int] = None
@@ -115,6 +118,9 @@ class AutonomyProcessRunner:
 
         self._resp_q = queue.Queue()
         self._next_step_id = 0
+        self._last_cam0_ref = None
+        self._last_cam1_ref = None
+        self._psutil_proc = None
         self.last_error = None
         self.last_error_line = None
         self.last_traceback = None
@@ -130,6 +136,10 @@ class AutonomyProcessRunner:
             env=_build_sanitized_env(),
         )
         self._alive = True
+        try:
+            self._psutil_proc = psutil.Process(self._proc.pid)
+        except Exception:
+            self._psutil_proc = None
         self._reader_thread = threading.Thread(target=self._read_loop, daemon=True)
         self._reader_thread.start()
         self._stderr_thread = threading.Thread(target=self._stderr_loop, daemon=True)
@@ -217,26 +227,42 @@ class AutonomyProcessRunner:
         if not self._alive or self._proc is None or self._proc.poll() is not None:
             return None
 
-        # Memory limit enforcement
-        try:
-            rss_mb = psutil.Process(self._proc.pid).memory_info().rss / (1024 * 1024)
-            if rss_mb > self.max_memory_mb:
-                self.last_error = f"Memory limit exceeded ({rss_mb:.0f} MB > {self.max_memory_mb} MB)."
-                self.status = "error"
-                self.stop(preserve_status=True)
-                return None
-        except Exception:
-            pass
-
         self._next_step_id += 1
         step_id = self._next_step_id
+
+        # Memory limit enforcement (sampled every 16 steps using cached psutil handle)
+        if self._psutil_proc is not None and (step_id & 15) == 1:
+            try:
+                rss_mb = self._psutil_proc.memory_info().rss / (1024 * 1024)
+                if rss_mb > self.max_memory_mb:
+                    self.last_error = f"Memory limit exceeded ({rss_mb:.0f} MB > {self.max_memory_mb} MB)."
+                    self.status = "error"
+                    self.stop(preserve_status=True)
+                    return None
+            except Exception:
+                pass
+
+        cam0 = obs_dict.get("camera")
+        cam1 = obs_dict.get("camera_secondary")
+        if cam0 is not None and cam0 is self._last_cam0_ref:
+            cam0_wire: Any = "same"
+        else:
+            self._last_cam0_ref = cam0
+            cam0_wire = self._encode_image(cam0)
+
+        if cam1 is not None and cam1 is self._last_cam1_ref:
+            cam1_wire: Any = "same"
+        else:
+            self._last_cam1_ref = cam1
+            cam1_wire = self._encode_image(cam1)
+
         clean_obs = {k: v for k, v in obs_dict.items() if k not in ("camera", "camera_secondary")}
         payload = {
             "cmd": "step",
             "step_id": step_id,
             "obs": clean_obs,
-            "cam0": self._encode_image(obs_dict.get("camera")),
-            "cam1": self._encode_image(obs_dict.get("camera_secondary")),
+            "cam0": cam0_wire,
+            "cam1": cam1_wire,
         }
         try:
             assert self._proc.stdin is not None
@@ -301,6 +327,9 @@ class AutonomyProcessRunner:
 
     def stop(self, preserve_status: bool = False) -> None:
         self._alive = False
+        self._psutil_proc = None
+        self._last_cam0_ref = None
+        self._last_cam1_ref = None
         if not preserve_status:
             self.status = "stopped"
         if self._proc is not None:

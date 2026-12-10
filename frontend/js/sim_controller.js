@@ -51,6 +51,7 @@ window.SimController = (function () {
       this._renderRes = null;
       this._touchPinchDist = null;
       this._wideMode = false;
+      this._lastRenderedFrameB64 = null;
     }
 
     resetForRoomSwitch() {
@@ -58,6 +59,7 @@ window.SimController = (function () {
       this._pendingFocusDroneId = null;
       this._pendingRestart = false;
       this._lastFleetKeys = "";
+      this._lastRenderedFrameB64 = null;
       this._frameCount = 0;
       this._fps = 0;
     }
@@ -182,6 +184,7 @@ window.SimController = (function () {
       this._boundCleanup.forEach((fn) => fn());
       this._boundCleanup = [];
       this._lastFleetKeys = "";
+      this._lastRenderedFrameB64 = null;
       this.orbitState.dragging = false;
       this._scrubberDragging = false;
       document.body.classList.remove("sim-wide");
@@ -410,10 +413,14 @@ window.SimController = (function () {
         }
       } else if (img) {
         if (this.app.lastSimFrameB64) {
-          img.src = `data:image/jpeg;base64,${this.app.lastSimFrameB64}`;
+          if (this._lastRenderedFrameB64 !== this.app.lastSimFrameB64) {
+            this._lastRenderedFrameB64 = this.app.lastSimFrameB64;
+            img.src = `data:image/jpeg;base64,${this.app.lastSimFrameB64}`;
+          }
           img.classList.remove("hidden");
           if (emptyOverlay) emptyOverlay.classList.add("hidden");
         } else {
+          this._lastRenderedFrameB64 = null;
           img.classList.add("hidden");
           if (emptyOverlay) emptyOverlay.classList.remove("hidden");
         }

@@ -11,10 +11,10 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="${HOME}/.local/bin:${PATH}"
 
 PORT="${DRONESIM_PORT:-8080}"
-FPS="${DRONESIM_FPS:-20}"
+FPS="${DRONESIM_FPS:-30}"
 RENDER_WIDTH="${DRONESIM_RENDER_WIDTH:-1920}"
 RENDER_HEIGHT="${DRONESIM_RENDER_HEIGHT:-1080}"
-JPEG_QUALITY="${DRONESIM_JPEG_QUALITY:-90}"
+JPEG_QUALITY="${DRONESIM_JPEG_QUALITY:-88}"
 HOST_PASSWORD="${DRONESIM_HOST_PASSWORD:-}"
 LOCAL_ONLY=0
 SKIP_FIREBASE=0
@@ -29,7 +29,7 @@ connects from anywhere.
 
 Options:
   --port <port>           Backend port (default: 8080)
-  --fps <fps>             Max broadcast FPS (default: 20)
+  --fps <fps>             Max broadcast FPS (default: 30)
   --res <preset>          Default stream preset: 540p, 720p, 1080p, 1440p (default: 1080p)
   --host-password <pass>  Host admin password (or set DRONESIM_HOST_PASSWORD)
   --local-only            Run backend locally without Cloudflare tunnel or Firebase deploy
@@ -46,8 +46,8 @@ while [[ $# -gt 0 ]]; do
       case "$2" in
         540p) RENDER_WIDTH=960; RENDER_HEIGHT=540; JPEG_QUALITY=82 ;;
         720p) RENDER_WIDTH=1280; RENDER_HEIGHT=720; JPEG_QUALITY=86 ;;
-        1080p) RENDER_WIDTH=1920; RENDER_HEIGHT=1080; JPEG_QUALITY=90 ;;
-        1440p) RENDER_WIDTH=2560; RENDER_HEIGHT=1440; JPEG_QUALITY=90 ;;
+        1080p) RENDER_WIDTH=1920; RENDER_HEIGHT=1080; JPEG_QUALITY=88 ;;
+        1440p) RENDER_WIDTH=2560; RENDER_HEIGHT=1440; JPEG_QUALITY=88 ;;
         *) echo "Unknown --res preset '$2' (expected 540p, 720p, 1080p, or 1440p)" >&2; exit 1 ;;
       esac
       shift 2 ;;

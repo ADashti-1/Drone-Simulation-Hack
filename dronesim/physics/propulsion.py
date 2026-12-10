@@ -56,6 +56,8 @@ class QuadcopterPropulsionModel:
         self.motor_positions = np.array(self.frame.motor_positions(), dtype=np.float64)  # (4, 3)
         rep = validate_drone_config(config)
         self.com = np.array(rep.specs.center_of_mass_m, dtype=np.float64) if rep.specs else np.zeros(3, dtype=np.float64)
+        self._lever_x = self.motor_positions[:, 0] - self.com[0]
+        self._lever_y = self.motor_positions[:, 1] - self.com[1]
 
         # Calibrate k_t, k_q from catalog + battery nominal point
         self.max_thrust_nom, self.max_rpm_nom, self.max_curr_nom = compute_motor_prop_max_thrust(
@@ -107,14 +109,14 @@ class QuadcopterPropulsionModel:
         v_ratio = max(0.0, v_bus / self.battery.spec.nominal_voltage_v)
         target_rpms = cmds * self.max_rpm_nom * v_ratio
 
-        # First-order motor acceleration / deceleration lag
-        for i in range(4):
-            tau = self.tau_up if target_rpms[i] >= self.motor_rpms[i] else self.tau_down
-            alpha = min(1.0, dt / max(tau, 1e-4))
-            self.motor_rpms[i] += alpha * (target_rpms[i] - self.motor_rpms[i])
+        # First-order motor acceleration / deceleration lag (vectorized)
+        taus = np.where(target_rpms >= self.motor_rpms, self.tau_up, self.tau_down)
+        alphas = np.minimum(1.0, dt / np.maximum(taus, 1e-4))
+        self.motor_rpms += alphas * (target_rpms - self.motor_rpms)
 
-        n_rps = self.motor_rpms / 60.0
-        thrusts = self.k_t * (n_rps ** 2)
+        n_rps = self.motor_rpms * (1.0 / 60.0)
+        n_rps_sq = n_rps * n_rps
+        thrusts = self.k_t * n_rps_sq
 
         # Subtle physical ground effect when within 1.5 rotor diameters of floor
         d_prop = self.prop.diameter_m
@@ -123,22 +125,27 @@ class QuadcopterPropulsionModel:
             thrusts = thrusts * ge_boost
 
         # Reaction torques
-        drag_torques = self.k_q * (n_rps ** 2)
+        drag_torques = self.k_q * n_rps_sq
 
-        # Total force & torque about center of mass in body frame
-        force_body = np.array([0.0, 0.0, float(np.sum(thrusts))], dtype=np.float64)
-        torque_body = np.zeros(3, dtype=np.float64)
-        for i in range(4):
-            r = self.motor_positions[i] - self.com
-            f_vec = np.array([0.0, 0.0, thrusts[i]], dtype=np.float64)
-            torque_body += np.cross(r, f_vec)
-            torque_body[2] += self.YAW_SIGNS[i] * drag_torques[i]
-
-        # Aerodynamic drag (linear + quadratic) and rotational damping
-        drag_f = -(self.cd_lin * vel_body + self.cd_quad * vel_body * np.abs(vel_body))
-        drag_t = -(self.cd_rot * angvel_body)
-        force_body += drag_f
-        torque_body += drag_t
+        # Total force & torque about center of mass in body frame: [rx, ry, rz] x [0, 0, T] = [ry*T, -rx*T, 0]
+        vx, vy, vz = float(vel_body[0]), float(vel_body[1]), float(vel_body[2])
+        wx, wy, wz = float(angvel_body[0]), float(angvel_body[1]), float(angvel_body[2])
+        force_body = np.array(
+            [
+                -(self.cd_lin[0] * vx + self.cd_quad[0] * vx * abs(vx)),
+                -(self.cd_lin[1] * vy + self.cd_quad[1] * vy * abs(vy)),
+                float(np.sum(thrusts)) - (self.cd_lin[2] * vz + self.cd_quad[2] * vz * abs(vz)),
+            ],
+            dtype=np.float64,
+        )
+        torque_body = np.array(
+            [
+                float(np.dot(self._lever_y, thrusts)) - self.cd_rot[0] * wx,
+                float(-np.dot(self._lever_x, thrusts)) - self.cd_rot[1] * wy,
+                float(np.dot(self.YAW_SIGNS, drag_torques)) - self.cd_rot[2] * wz,
+            ],
+            dtype=np.float64,
+        )
 
         # Motor current draw & battery update
         rpm_frac = np.clip(self.motor_rpms / max(self.max_rpm_nom, 1.0), 0.0, 1.5)
